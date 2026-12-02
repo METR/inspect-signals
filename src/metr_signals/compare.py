@@ -9,8 +9,9 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from inspect_ai._util.json import jsonable_python
 from inspect_ai.log import read_eval_log
+
+from metr_signals.fmt import jsonable_python
 
 MISSING = "<missing>"
 

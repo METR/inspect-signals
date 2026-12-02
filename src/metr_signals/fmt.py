@@ -34,16 +34,24 @@ from typing import Any, Literal
 
 import inspect_ai
 import pydantic
-from inspect_ai._util.json import jsonable_python
 from inspect_ai.event import Event, ModelEvent
+
+# The one import from Inspect's private modules. Inspect's public `condense_events` builds a
+# fresh pool on every call, so a hook using it re-serializes the whole conversation per model call.
 from inspect_ai.event._pool_index import CallPoolIndex, MessagePoolIndex, condense_model_event_with_indices
-from inspect_ai.log import EvalLog, EvalPlan, EvalSample, EvalSpec
-from inspect_ai.log._condense import resolve_sample_attachments
+from inspect_ai.log import EvalLog, EvalPlan, EvalSample, EvalSpec, resolve_sample_attachments
 from inspect_ai.model import ChatMessage
+from pydantic_core import to_jsonable_python
 
 TYPE_PREFIX = "org.metr.inspect."
 TYPE_VERSION = ".v1"
 ID_NAMESPACE = uuid.UUID("5d0e7c1e-3f0a-4a57-9a56-2f1d1c3c8a10")
+
+
+def jsonable_python(value: Any) -> Any:
+    """An Inspect object as plain JSON values, the way Inspect writes a log: fields that are None left out."""
+    return to_jsonable_python(value, exclude_none=True, fallback=lambda _value: None)
+
 
 # Signals about a sample that are not transcript events.
 NOT_EVENTS = {"message", "call_message", "sample_attempt_start", "sample_attempt_end", "sample_end"}

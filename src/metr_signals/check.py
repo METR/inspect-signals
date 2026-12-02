@@ -11,12 +11,11 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from inspect_ai._util.json import jsonable_python
 from inspect_ai.log import EvalLog, EvalSample, read_eval_log, read_eval_log_sample, read_eval_log_sample_summaries
 
 from metr_signals.compare import differences
 from metr_signals.convert import final_events
-from metr_signals.fmt import Producer, SampleEvents, Signal, log_writer
+from metr_signals.fmt import Producer, SampleEvents, Signal, jsonable_python, log_writer
 
 # What a sample that cannot be converted or rebuilt raises: bad or unexpected data in the log
 # (pydantic's ValidationError is a ValueError), or a field this code assumed and didn't find.

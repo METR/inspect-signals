@@ -9,8 +9,9 @@ from __future__ import annotations
 
 import datetime
 import os
+from collections.abc import Mapping
 from pathlib import Path
-from typing import override
+from typing import Any, override
 
 from inspect_ai.event import Event, ModelEvent
 from inspect_ai.hooks import (
@@ -24,17 +25,28 @@ from inspect_ai.hooks import (
     TaskStart,
 )
 from inspect_ai.log import transcript
-from inspect_ai.log._condense import resolve_event_calls
 
 from metr_signals.fmt import Producer, SampleEvents, Signal, run_writer
 from metr_signals.sink import JsonlSink, Sink
 
 FILE_ENV = "METR_SIGNALS_FILE"
 WRITER_ENV = "METR_SIGNALS_WRITER"
+ATTACHMENT = "attachment://"
 
 
 def _now() -> datetime.datetime:
     return datetime.datetime.now(datetime.UTC)
+
+
+def _text_back(value: Any, attachments: Mapping[str, str]) -> Any:
+    """`value` with each `attachment://<key>` string swapped for the text Inspect keeps under that key."""
+    if isinstance(value, str) and value.startswith(ATTACHMENT):
+        return attachments.get(value.removeprefix(ATTACHMENT), value)
+    if isinstance(value, list):
+        return [_text_back(item, attachments) for item in value]
+    if isinstance(value, dict):
+        return {key: _text_back(item, attachments) for key, item in value.items()}
+    return value
 
 
 class SignalHooks(Hooks):
@@ -67,7 +79,14 @@ class SignalHooks(Hooks):
         if isinstance(event, ModelEvent) and event.call is not None:
             # While a sample runs, Inspect swaps long strings in the provider call for references
             # to text it keeps on the sample's transcript. Put the text back so the signal is whole.
-            event = resolve_event_calls([event], transcript().attachments)[0]
+            attachments = transcript().attachments
+            call = event.call.model_copy(
+                update={
+                    "request": _text_back(event.call.request, attachments),
+                    "response": _text_back(event.call.response, attachments),
+                }
+            )
+            event = event.model_copy(update={"call": call})
         if sample_uuid not in self._samples:
             self._samples[sample_uuid] = SampleEvents(producer, sample_uuid)
         for signal in self._samples[sample_uuid].signals(event):
