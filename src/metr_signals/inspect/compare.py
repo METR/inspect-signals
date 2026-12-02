@@ -11,7 +11,7 @@ from typing import Any
 
 from inspect_ai.log import read_eval_log
 
-from metr_signals.fmt import jsonable_python
+from metr_signals.inspect.produce import jsonable_python
 
 MISSING = "<missing>"
 

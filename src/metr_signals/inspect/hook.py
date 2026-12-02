@@ -1,0 +1,158 @@
+"""The live publisher: writes a signal when Inspect records an event and again when it completes.
+
+METR_SIGNALS_TO   where signals go: a local directory. The hook is off without it.
+METR_SIGNALS_JOB  the Hawk job this run belongs to. Hawk knows it and Inspect does not, so it
+                  is a setting. With it, every `source` starts `/runner/<job>/`; without it,
+                  `/inspect/` and the signals carry no job.
+
+Events come from a subscription to each sample's transcript, which is how Inspect feeds its own
+log: the subscriber is called when an event is recorded, in progress or not, and again when it
+changes. It is called where it may not wait, so signals go into a `Buffered` writer, and the
+hook waits for them to be written when a sample ends and when a task ends.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import datetime
+import os
+from collections.abc import Callable, Mapping
+from typing import Any, override
+
+from inspect_ai.event import Event, ModelEvent
+from inspect_ai.hooks import Hooks, RunEnd, SampleAttemptEnd, SampleAttemptStart, SampleEnd, TaskEnd, TaskStart
+from inspect_ai.log import transcript
+
+from metr_signals.inspect.produce import InspectSignals, SampleEvents, local_publisher, runner_publisher
+from metr_signals.signal import Signal
+from metr_signals.writers import Buffered, open_writer
+
+TO_ENV = "METR_SIGNALS_TO"
+JOB_ENV = "METR_SIGNALS_JOB"
+ATTACHMENT = "attachment://"
+
+
+def _now() -> datetime.datetime:
+    return datetime.datetime.now(datetime.UTC)
+
+
+def _text_back(value: Any, attachments: Mapping[str, str]) -> Any:
+    """`value` with each `attachment://<key>` string swapped for the text Inspect keeps under that key."""
+    if isinstance(value, str) and value.startswith(ATTACHMENT):
+        return attachments.get(value.removeprefix(ATTACHMENT), value)
+    if isinstance(value, list):
+        return [_text_back(item, attachments) for item in value]
+    if isinstance(value, dict):
+        return {key: _text_back(item, attachments) for key, item in value.items()}
+    return value
+
+
+class SignalHooks(Hooks):
+    def __init__(self) -> None:
+        self._out: Buffered | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._runs: dict[str, InspectSignals] = {}
+        self._samples: dict[str, SampleEvents] = {}
+        self._unsubscribe: dict[str, Callable[[], None]] = {}
+        self._retried_text: dict[str, dict[str, str]] = {}
+
+    @override
+    def enabled(self) -> bool:
+        return TO_ENV in os.environ
+
+    @override
+    def needs_full_sample(self) -> bool:
+        return False
+
+    def _put(self, signals: list[Signal]) -> None:
+        loop = asyncio.get_running_loop()
+        if self._out is None or self._loop is not loop:
+            # One writer per event loop: Inspect starts a new loop for each eval() call.
+            self._out, self._loop = Buffered(open_writer(os.environ[TO_ENV])), loop
+        self._out.put(signals)
+
+    async def _flush(self) -> None:
+        if self._out is not None:
+            await self._out.flush()
+
+    def _run(self, run_id: str, eval_set_id: str | None) -> InspectSignals:
+        if run_id not in self._runs:
+            job = os.environ.get(JOB_ENV)
+            publisher = runner_publisher(job, run_id) if job else local_publisher(run_id)
+            self._runs[run_id] = InspectSignals(publisher, run_id, eval_set_id)
+        return self._runs[run_id]
+
+    @override
+    async def on_task_start(self, data: TaskStart) -> None:
+        self._put([self._run(data.run_id, data.eval_set_id).task_start(data.spec, data.plan)])
+
+    @override
+    async def on_task_end(self, data: TaskEnd) -> None:
+        self._put([self._run(data.run_id, data.eval_set_id).task_end(data.log)])
+        await self._flush()
+
+    @override
+    async def on_sample_attempt_start(self, data: SampleAttemptStart) -> None:
+        run = self._run(data.run_id, data.eval_set_id)
+        self._put([run.sample_attempt_start(data.eval_id, data.sample_id, data.attempt, _now())])
+        # One per sample, not per attempt: a message keeps its index across attempts.
+        events = self._samples.setdefault(data.sample_id, SampleEvents(run, data.sample_id))
+        sample_transcript = transcript()
+
+        def recorded(event: Event) -> None:
+            if isinstance(event, ModelEvent) and event.call is not None:
+                # Inspect swaps long strings in a provider call for references to text it keeps
+                # on the transcript. A subscriber sees the call whole only in the report that
+                # first carries it, so put the text back in every report.
+                call = event.call.model_copy(
+                    update={
+                        "request": _text_back(event.call.request, sample_transcript.attachments),
+                        "response": _text_back(event.call.response, sample_transcript.attachments),
+                    }
+                )
+                event = event.model_copy(update={"call": call})
+            self._put(events.signals(event))
+
+        # What Inspect recorded before calling this hook (the init span, sample_init, sandbox setup).
+        for event in sample_transcript.events:
+            recorded(event)
+        self._unsubscribe[data.sample_id] = sample_transcript.subscribe(recorded)
+
+    @override
+    async def on_sample_attempt_end(self, data: SampleAttemptEnd) -> None:
+        unsubscribe = self._unsubscribe.pop(data.sample_id, None)
+        if unsubscribe is not None:
+            unsubscribe()
+        if data.sample_id in self._samples:
+            self._put(self._samples[data.sample_id].unfinished())
+        if data.will_retry:
+            # Inspect keeps a few of this attempt's events on the finished sample (error_retries),
+            # with long strings of their provider calls still swapped for references to text on
+            # this attempt's transcript. Keep that text so on_sample_end can put it back.
+            self._retried_text.setdefault(data.sample_id, {}).update(transcript().attachments)
+        run = self._run(data.run_id, data.eval_set_id)
+        self._put(
+            [run.sample_attempt_end(data.eval_id, data.sample_id, data.attempt, data.will_retry, data.error, _now())]
+        )
+
+    @override
+    async def on_sample_end(self, data: SampleEnd) -> None:
+        self._samples.pop(data.sample_id, None)
+        sample = data.sample
+        retried_text = self._retried_text.pop(data.sample_id, None)
+        if retried_text:
+            sample = sample.model_copy(update={"attachments": {**retried_text, **sample.attachments}})
+        if sample.timelines is None and transcript().timelines:
+            # When Inspect has moved a long sample's events out of memory it hands hooks the
+            # sample without its custom timelines. They are still on the transcript, and a
+            # timeline is written as a list of event uuids, so it is small.
+            sample = sample.model_copy(update={"timelines": list(transcript().timelines)})
+        self._put([self._run(data.run_id, data.eval_set_id).sample_end(data.eval_id, sample)])
+        await self._flush()
+
+    @override
+    async def on_run_end(self, data: RunEnd) -> None:
+        self._runs.pop(data.run_id, None)
+        if self._out is not None and self._loop is asyncio.get_running_loop():
+            out, self._out = self._out, None
+            await out.close()

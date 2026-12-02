@@ -1,0 +1,216 @@
+"""The one place an Inspect object becomes a signal.
+
+Types, all `org.metr.inspect.<name>.v1`:
+
+    <event>               one Inspect transcript event (tool, model, span_begin, ...)
+    message               one message of a sample's conversation, sent once, with its index
+    call_message          one message of a raw request to the provider, sent once, with its index
+    task_start            the eval spec and the plan
+    task_end              the log's header
+    sample_attempt_start  the attempt number
+    sample_attempt_end    the attempt number, the error, and whether Inspect will retry
+    sample_end            the finished sample without its events
+
+A model event does not repeat the conversation. Its `input_refs` and `call.call_refs` are index
+ranges into the sample's `message` and `call_message` signals, the encoding an .eval file uses;
+`inspect_ai.log.expand_events` puts them back.
+
+The live hook and the converter that reads a finished log both build signals here, so they
+cannot disagree about the format.
+"""
+
+from __future__ import annotations
+
+import datetime
+import hashlib
+import json
+from typing import Any
+
+import inspect_ai
+from inspect_ai.event import Event, ModelEvent
+from inspect_ai.log import (
+    CallPoolIndex,
+    EvalLog,
+    EvalPlan,
+    EvalSample,
+    EvalSpec,
+    MessagePoolIndex,
+    condense_model_event_with_indices,
+    resolve_sample_attachments,
+)
+from inspect_ai.model import ChatMessage
+from pydantic_core import to_jsonable_python
+
+from metr_signals.signal import Publisher, Signal
+
+TYPE_PREFIX = "org.metr.inspect."
+TYPE_VERSION = ".v1"
+# Says which Inspect release wrote the body. The number in `type` changes only when a reader would break.
+DATASCHEMA = f"urn:metr:inspect:{inspect_ai.__version__}"
+
+# Signals about a sample that are not transcript events.
+NOT_EVENTS = {"message", "call_message", "sample_attempt_start", "sample_attempt_end", "sample_end"}
+
+
+def name_of(signal: Signal) -> str:
+    return signal.type.removeprefix(TYPE_PREFIX).removesuffix(TYPE_VERSION)
+
+
+def jsonable_python(value: Any) -> Any:
+    """An Inspect object as plain JSON values, the way Inspect writes a log: fields that are None left out."""
+    return to_jsonable_python(value, exclude_none=True, fallback=lambda _value: None)
+
+
+def runner_publisher(job: str, run_id: str) -> Publisher:
+    """A run under a Hawk job. The bus holds a runner to a `source` that starts with its own job."""
+    return Publisher(f"/runner/{job}/{run_id}", job)
+
+
+def local_publisher(run_id: str) -> Publisher:
+    """A run that belongs to no Hawk job. Inspect makes the run id up, so a restarted run never reuses a stream's numbers."""
+    return Publisher(f"/inspect/{run_id}")
+
+
+def log_publisher(eval_id: str, job: str | None = None) -> Publisher:
+    """A finished log being converted: a publisher of its own, the same for every conversion of that log."""
+    return Publisher(f"/log/{eval_id}", job)
+
+
+def sample_subject(sample_uuid: str) -> str:
+    return f"sample/{sample_uuid}"
+
+
+def task_subject(task_id: str) -> str:
+    """Inspect's task id, which stays the same when `eval_set()` retries the task (the eval id does not)."""
+    return f"task/{task_id}"
+
+
+class InspectSignals:
+    """Makes Inspect's signals for one run through one publisher: a stream per sample and per task."""
+
+    def __init__(self, publisher: Publisher, run_id: str, eval_set_id: str | None) -> None:
+        self.publisher = publisher
+        self.run_id = run_id
+        self.eval_set_id = eval_set_id
+
+    def signal(
+        self, name: str, subject: str, time: datetime.datetime | str, data: dict[str, Any], originid: str | None = None
+    ) -> Signal:
+        return self.publisher.signal(
+            f"{TYPE_PREFIX}{name}{TYPE_VERSION}",
+            subject,
+            time,
+            data,
+            subject=subject,
+            dataschema=DATASCHEMA,
+            originid=originid,
+        )
+
+    def _with_ids(self, eval_id: str, **fields: Any) -> dict[str, Any]:
+        """The ids Inspect gives every hook call, then the rest of what that hook is given."""
+        ids = {"eval_set_id": self.eval_set_id, "run_id": self.run_id, "eval_id": eval_id}
+        return jsonable_python({**ids, **fields})
+
+    def task_start(self, spec: EvalSpec, plan: EvalPlan) -> Signal:
+        data = self._with_ids(spec.eval_id, spec=spec, plan=plan)
+        return self.signal("task_start", task_subject(spec.task_id), spec.created, data)
+
+    def task_end(self, log: EvalLog) -> Signal:
+        header = log.model_copy(update={"samples": None})
+        data = self._with_ids(header.eval.eval_id, log=header)
+        return self.signal("task_end", task_subject(header.eval.task_id), header.stats.completed_at, data)
+
+    def sample_attempt_start(self, eval_id: str, sample_uuid: str, attempt: int, time: datetime.datetime) -> Signal:
+        data = self._with_ids(eval_id, sample_id=sample_uuid, attempt=attempt)
+        return self.signal("sample_attempt_start", sample_subject(sample_uuid), time, data)
+
+    def sample_attempt_end(
+        self, eval_id: str, sample_uuid: str, attempt: int, will_retry: bool, error: Any, time: datetime.datetime
+    ) -> Signal:
+        data = self._with_ids(eval_id, sample_id=sample_uuid, attempt=attempt, will_retry=will_retry, error=error)
+        return self.signal("sample_attempt_end", sample_subject(sample_uuid), time, data)
+
+    def sample_end(self, eval_id: str, sample: EvalSample) -> Signal:
+        if sample.uuid is None:
+            raise ValueError(f"sample {sample.id} epoch {sample.epoch} has no uuid")
+        # A retried sample keeps some events of its failed attempts under error_retries, and their
+        # provider calls can still point at text held in the sample's attachments.
+        without_events = resolve_sample_attachments(
+            sample.model_copy(update={"events": [], "events_data": None}), "full"
+        ).model_copy(update={"attachments": {}})
+        data = self._with_ids(eval_id, sample_id=sample.uuid, sample=without_events)
+        time = sample.completed_at or (sample.events[-1].timestamp if sample.events else sample.started_at)
+        if time is None:
+            raise ValueError(f"sample {sample.uuid} has no completion time, start time or events")
+        return self.signal("sample_end", sample_subject(sample.uuid), time, data)
+
+
+class SampleEvents:
+    """One sample: turns its events into signals, sending each message once.
+
+    A `message` signal's `index` names that message within the sample, across attempts.
+
+    Inspect reports an event when it is recorded and again when it changes. `signals` writes an
+    event's first report and its completion. A report in between (a model call gains its request
+    while still in progress) is held, and `unfinished` writes the last one held for an event that
+    never completed.
+    """
+
+    def __init__(self, signals: InspectSignals, sample_uuid: str) -> None:
+        self._signals = signals
+        self._subject = sample_subject(sample_uuid)
+        self._messages = MessagePoolIndex()
+        self._calls = CallPoolIndex()
+        self._sent: dict[str, bytes] = {}  # Inspect event uuid -> digest of the body last written
+        self._held: dict[str, dict[str, Any]] = {}  # event uuid -> an in-progress body not written
+
+    def _event_signal(self, body: dict[str, Any]) -> Signal:
+        # `originid` is Inspect's own id for the event: the same event reported twice is two
+        # signals with one originid, and a reader keeps the later one.
+        return self._signals.signal(body["event"], self._subject, body["timestamp"], body, originid=body["uuid"])
+
+    def signals(self, event: Event) -> list[Signal]:
+        """The signals for one report of an event: any messages it is the first to carry, then the event."""
+        out: list[Signal] = []
+        if isinstance(event, ModelEvent):
+            time = event.timestamp
+
+            def add_message(_hash: str, message: ChatMessage) -> int:
+                index = self._messages.size
+                data = {"index": index, "message": jsonable_python(message)}
+                out.append(self._signals.signal("message", self._subject, time, data))
+                return index
+
+            def add_call_message(_hash: str, message: Any) -> int:
+                index = self._calls.size
+                data = {"index": index, "message": message}
+                out.append(self._signals.signal("call_message", self._subject, time, data))
+                return index
+
+            event = condense_model_event_with_indices(
+                event,
+                messages=self._messages,
+                calls=self._calls,
+                walk_message=lambda message: message,
+                walk_call_message=lambda message: message,
+                add_message=add_message,
+                add_call=add_call_message,
+            )
+
+        body = jsonable_python(event)
+        uuid = body["uuid"]
+        digest = hashlib.blake2b(json.dumps(body, sort_keys=True).encode(), digest_size=16).digest()
+        if self._sent.get(uuid) == digest:
+            return out
+        if body.get("pending") and uuid in self._sent:
+            self._held[uuid] = body
+            return out
+        self._held.pop(uuid, None)
+        self._sent[uuid] = digest
+        out.append(self._event_signal(body))
+        return out
+
+    def unfinished(self) -> list[Signal]:
+        """The last report held for each event that never completed, for the end of an attempt."""
+        held, self._held = self._held, {}
+        return [self._event_signal(body) for body in held.values()]

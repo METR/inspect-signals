@@ -1,0 +1,117 @@
+"""A signal, and what any publisher needs to make one. Nothing here imports Inspect.
+
+A signal is a CloudEvents 1.0 event: the same keys for every publisher, around a body in the
+publisher's own format. What each key means is METR's event spec ("Event spec: every signal is
+a CloudEvent"); this module is that spec as a type.
+"""
+
+from __future__ import annotations
+
+import datetime
+import json
+import math
+import uuid
+from collections import defaultdict
+from typing import Any, Literal
+
+import pydantic
+
+ID_NAMESPACE = uuid.UUID("5d0e7c1e-3f0a-4a57-9a56-2f1d1c3c8a10")
+NUMBER_DOUBLE = "$numberDouble"
+_NON_FINITE = {"NaN": math.nan, "Infinity": math.inf, "-Infinity": -math.inf}
+
+
+class Signal(pydantic.BaseModel):
+    specversion: Literal["1.0"] = "1.0"
+    id: str
+    source: str
+    sequence: str
+    type: str
+    time: str
+    dataclassification: Literal["restricted", "internal"]
+    dataschema: str | None = None
+    subject: str | None = None
+    job: str | None = None
+    originid: str | None = None
+    causationid: str | None = None
+    dataref: str | None = None
+    datasha256: str | None = None
+    data: dict[str, Any] | None = None
+
+    def to_json(self) -> str:
+        """One line of strict JSON: the spec's form over HTTP, and a line of a signals file."""
+        return json.dumps(
+            self.model_dump(exclude_none=True), allow_nan=False, separators=(",", ":"), ensure_ascii=False
+        )
+
+    @classmethod
+    def from_json(cls, line: str | bytes) -> Signal:
+        return cls.model_validate_json(line)
+
+
+def encode_body(value: Any) -> Any:
+    """`value` as JSON can hold it: NaN and the infinities become `{"$numberDouble": "NaN"}`.
+
+    The form is MongoDB's Extended JSON. `decode_body` turns it back.
+    """
+    if isinstance(value, float) and not math.isfinite(value):
+        return {NUMBER_DOUBLE: "NaN" if math.isnan(value) else ("Infinity" if value > 0 else "-Infinity")}
+    if isinstance(value, dict):
+        return {key: encode_body(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [encode_body(item) for item in value]
+    return value
+
+
+def decode_body(value: Any) -> Any:
+    if isinstance(value, dict):
+        if len(value) == 1 and value.get(NUMBER_DOUBLE) in _NON_FINITE:
+            return _NON_FINITE[value[NUMBER_DOUBLE]]
+        return {key: decode_body(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [decode_body(item) for item in value]
+    return value
+
+
+class Publisher:
+    """Stamps and numbers what one publisher sends in one run: a numbered stream per `source`.
+
+    `source_start` is the part of every `source` that says who is publishing, the part a
+    credential can vouch for (a Hawk runner's is `/runner/<job>/<run>`). `job` is the Hawk job
+    the signals belong to, if any; a signal with a job may be read by whoever may read the job,
+    and one without by any staff.
+    """
+
+    def __init__(self, source_start: str, job: str | None = None) -> None:
+        self.source_start = source_start
+        self.job = job
+        self._next: defaultdict[str, int] = defaultdict(int)
+
+    def signal(
+        self,
+        type: str,
+        stream: str,
+        time: datetime.datetime | str,
+        data: dict[str, Any],
+        *,
+        subject: str | None = None,
+        dataschema: str | None = None,
+        originid: str | None = None,
+    ) -> Signal:
+        source = f"{self.source_start}/{stream}"
+        self._next[source] += 1
+        sequence = f"{self._next[source]:010d}"
+        return Signal(
+            # The same source and number always give the same id, so a signal written twice is one signal.
+            id=str(uuid.uuid5(ID_NAMESPACE, f"{source}|{sequence}")),
+            source=source,
+            sequence=sequence,
+            type=type,
+            time=time if isinstance(time, str) else time.isoformat(),
+            dataclassification="restricted" if self.job else "internal",
+            dataschema=dataschema,
+            subject=subject,
+            job=self.job,
+            originid=originid,
+            data=encode_body(data),
+        )
