@@ -33,7 +33,7 @@ def _paths(a: Any, b: Any) -> Counter[str]:
 def check_log(path: str | Path) -> dict[str, Any]:
     header = read_eval_log(str(path), header_only=True)
     spec = header.eval
-    producer = Producer(log_writer(spec.eval_id), spec.run_id, spec.eval_set_id, "backfill")
+    producer = Producer(log_writer(spec.eval_id), spec.run_id, spec.eval_set_id)
     result: dict[str, Any] = {
         "file": Path(path).name,
         "written_by_inspect": (spec.packages or {}).get("inspect_ai"),

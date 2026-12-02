@@ -72,7 +72,7 @@ class SignalHooks(Hooks):
     def _producer(self, run_id: str, eval_set_id: str | None) -> Producer:
         if run_id not in self._producers:
             writer = run_writer(run_id, os.environ.get(WRITER_ENV, "/inspect"))
-            self._producers[run_id] = Producer(writer, run_id, eval_set_id, lane="live")
+            self._producers[run_id] = Producer(writer, run_id, eval_set_id)
         return self._producers[run_id]
 
     def _publish_event(self, producer: Producer, sample_uuid: str, event: Event) -> None:

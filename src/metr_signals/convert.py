@@ -25,11 +25,11 @@ _events = pydantic.TypeAdapter(list[Event])
 _messages = pydantic.TypeAdapter(list[ChatMessage])
 
 
-def signals_from_log(path: str | Path, lane: str | None = "backfill") -> Iterator[Signal]:
+def signals_from_log(path: str | Path) -> Iterator[Signal]:
     """Every signal a finished log holds: task start, each sample's events and end, task end."""
     header = read_eval_log(str(path), header_only=True)
     spec = header.eval
-    producer = Producer(log_writer(spec.eval_id), spec.run_id, spec.eval_set_id, lane)
+    producer = Producer(log_writer(spec.eval_id), spec.run_id, spec.eval_set_id)
     yield producer.task_start(spec, header.plan)
     # One sample in memory at a time, in the order the log lists them (the order they finished).
     for summary in read_eval_log_sample_summaries(str(path)):

@@ -70,11 +70,9 @@ class Signal(pydantic.BaseModel):
     subject: str
     sequence: str
     time: str
-    # Who may read it. "job": whoever may read the signal's `job`. "staff": any staff, for
-    # signals about shared infrastructure. Not "default", which is also a Kubernetes namespace,
-    # and Kubernetes and Hubble bodies carry those.
-    namespace: Literal["job", "staff"] = "job"
-    lane: str | None = None
+    # Which read rule applies, in the words of CloudEvents' data classification extension.
+    # "restricted": whoever may read the signal's `job`. "internal": any staff.
+    dataclassification: Literal["restricted", "internal"]
     job: str | None = None
     originid: str | None = None
     data: dict[str, Any]
@@ -120,11 +118,10 @@ def log_writer(eval_id: str) -> str:
 class Producer:
     """Numbers and stamps the signals one writer sends, one numbered stream per sample or task."""
 
-    def __init__(self, writer: str, run_id: str, eval_set_id: str | None, lane: str | None) -> None:
+    def __init__(self, writer: str, run_id: str, eval_set_id: str | None) -> None:
         self.writer = writer
         self.run_id = run_id
         self.eval_set_id = eval_set_id
-        self.lane = lane
         self._next: defaultdict[str, int] = defaultdict(int)
 
     def signal(
@@ -146,7 +143,8 @@ class Producer:
             subject=subject,
             sequence=sequence,
             time=time if isinstance(time, str) else time.isoformat(),
-            lane=self.lane,
+            # The spec: a signal that belongs to no job is readable by any staff.
+            dataclassification="restricted" if self.eval_set_id else "internal",
             job=self.eval_set_id,
             originid=originid,
             data=data,
