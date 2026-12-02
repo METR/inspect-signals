@@ -194,7 +194,7 @@ Each test in `tests/test_signals.py` runs a scripted eval (no provider is called
 Also run on 2026-12-02, outside the test suite:
 
 - `metr-signals check`'s round trip over 10,338 recent production samples (1,333 log files from 245 eval sets, 8.2 million signals, the largest 46 MB): none differed. This ran on commit `3dd51ff`; the commits after it changed the live hook and where signals go, which the check does not use.
-- Three live runs against real providers with the hook on: a lead agent with a hand-off sub-agent, a sub-agent as a tool and parallel tool calls, on Claude Haiku 4.5 and on GPT-5 mini, and Claude Code through the sandbox bridge with Hawk's bounded-transcript setting. Each rebuilt log was the same as Inspect's, and every tool call and model call had a first signal written while it was in progress. Inspect awaited the hook before every model call in all three (13, 11 and 5 calls), Claude Code's through the bridge included, so that is where a bridge agent is held too.
+- Three live runs against real providers with the hook on: a lead agent with a hand-off sub-agent, a sub-agent as a tool and parallel tool calls, on Claude Haiku 4.5 and on GPT-5 mini, and Claude Code through the sandbox bridge with Hawk's bounded-transcript setting. Each rebuilt log was the same as Inspect's, and every tool call and model call had a first signal written while it was in progress. Inspect awaited the hook once for every model call in all three (12, 10 and 5 calls in the last runs), Claude Code's through the bridge included, so that is where a bridge agent is held too.
 
 ## Not done
 
