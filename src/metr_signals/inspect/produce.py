@@ -24,6 +24,7 @@ from __future__ import annotations
 import datetime
 import hashlib
 import json
+import re
 from typing import Any
 
 import inspect_ai
@@ -48,6 +49,10 @@ TYPE_VERSION = ".v1"
 # Says which Inspect release wrote the body. The number in `type` changes only when a reader would break.
 DATASCHEMA = f"urn:metr:inspect:{inspect_ai.__version__}"
 
+# What Inspect writes in place of an image when the eval's `log_images` is off, and its test for one.
+IMAGE_REMOVED = "<base64-data-removed>"
+_DATA_URI = re.compile(r"^data:[^,]*;base64,")
+
 # Signals about a sample that are not transcript events.
 NOT_EVENTS = {"message", "call_message", "sample_attempt_start", "sample_attempt_end", "sample_end"}
 
@@ -59,6 +64,17 @@ def name_of(signal: Signal) -> str:
 def jsonable_python(value: Any) -> Any:
     """An Inspect object as plain JSON values, the way Inspect writes a log: fields that are None left out."""
     return to_jsonable_python(value, exclude_none=True, fallback=lambda _value: None)
+
+
+def without_images(value: Any) -> Any:
+    """`value` with each base64 data URI replaced as Inspect replaces it in a log when `log_images` is off."""
+    if isinstance(value, str):
+        return IMAGE_REMOVED if _DATA_URI.match(value) else value
+    if isinstance(value, list):
+        return [without_images(item) for item in value]
+    if isinstance(value, dict):
+        return {key: without_images(item) for key, item in value.items()}
+    return value
 
 
 def runner_publisher(job: str, run_id: str) -> Publisher:
@@ -118,7 +134,9 @@ class InspectSignals:
     def task_end(self, log: EvalLog) -> Signal:
         header = log.model_copy(update={"samples": None})
         data = self._with_ids(header.eval.eval_id, log=header)
-        return self.signal("task_end", task_subject(header.eval.task_id), header.stats.completed_at, data)
+        # The log of a run that was killed has no completion time.
+        time = header.stats.completed_at or header.stats.started_at or header.eval.created
+        return self.signal("task_end", task_subject(header.eval.task_id), time, data)
 
     def sample_attempt_start(self, eval_id: str, sample_uuid: str, attempt: int, time: datetime.datetime) -> Signal:
         data = self._with_ids(eval_id, sample_id=sample_uuid, attempt=attempt)
@@ -130,15 +148,17 @@ class InspectSignals:
         data = self._with_ids(eval_id, sample_id=sample_uuid, attempt=attempt, will_retry=will_retry, error=error)
         return self.signal("sample_attempt_end", sample_subject(sample_uuid), time, data)
 
-    def sample_end(self, eval_id: str, sample: EvalSample) -> Signal:
+    def sample_end(self, eval_id: str, sample: EvalSample, log_images: bool = True) -> Signal:
         if sample.uuid is None:
-            raise ValueError(f"sample {sample.id} epoch {sample.epoch} has no uuid")
+            raise ValueError(f"sample {sample.id} epoch {sample.epoch} has no uuid: written before Inspect 0.3.70")
         # A retried sample keeps some events of its failed attempts under error_retries, and their
         # provider calls can still point at text held in the sample's attachments.
         without_events = resolve_sample_attachments(
             sample.model_copy(update={"events": [], "events_data": None}), "full"
         ).model_copy(update={"attachments": {}})
         data = self._with_ids(eval_id, sample_id=sample.uuid, sample=without_events)
+        if not log_images:
+            data = without_images(data)
         time = sample.completed_at or (sample.events[-1].timestamp if sample.events else sample.started_at)
         if time is None:
             raise ValueError(f"sample {sample.uuid} has no completion time, start time or events")
@@ -156,13 +176,18 @@ class SampleEvents:
     never completed.
     """
 
-    def __init__(self, signals: InspectSignals, sample_uuid: str) -> None:
+    def __init__(self, signals: InspectSignals, sample_uuid: str, log_images: bool = True) -> None:
         self._signals = signals
         self._subject = sample_subject(sample_uuid)
+        self._log_images = log_images
         self._messages = MessagePoolIndex()
         self._calls = CallPoolIndex()
         self._sent: dict[str, bytes] = {}  # Inspect event uuid -> digest of the body last written
         self._held: dict[str, dict[str, Any]] = {}  # event uuid -> an in-progress body not written
+
+    def _body(self, value: Any) -> Any:
+        body = jsonable_python(value)
+        return body if self._log_images else without_images(body)
 
     def _event_signal(self, body: dict[str, Any]) -> Signal:
         # `originid` is Inspect's own id for the event: the same event reported twice is two
@@ -177,13 +202,13 @@ class SampleEvents:
 
             def add_message(_hash: str, message: ChatMessage) -> int:
                 index = self._messages.size
-                data = {"index": index, "message": jsonable_python(message)}
+                data = {"index": index, "message": self._body(message)}
                 out.append(self._signals.signal("message", self._subject, time, data))
                 return index
 
             def add_call_message(_hash: str, message: Any) -> int:
                 index = self._calls.size
-                data = {"index": index, "message": message}
+                data = {"index": index, "message": self._body(message)}
                 out.append(self._signals.signal("call_message", self._subject, time, data))
                 return index
 
@@ -197,10 +222,14 @@ class SampleEvents:
                 add_call=add_call_message,
             )
 
-        body = jsonable_python(event)
-        uuid = body["uuid"]
+        body = self._body(event)
+        uuid = body.get("uuid")
+        if uuid is None:
+            raise ValueError("an event has no uuid: the log was written before Inspect 0.3.113")
         digest = hashlib.blake2b(json.dumps(body, sort_keys=True).encode(), digest_size=16).digest()
         if self._sent.get(uuid) == digest:
+            # Back to what was last written, so anything held since is out of date.
+            self._held.pop(uuid, None)
             return out
         if body.get("pending") and uuid in self._sent:
             self._held[uuid] = body

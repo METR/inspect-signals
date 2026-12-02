@@ -10,6 +10,7 @@ from __future__ import annotations
 import datetime
 import json
 import math
+import re
 import uuid
 from collections import defaultdict
 from typing import Any, Literal
@@ -19,6 +20,7 @@ import pydantic
 ID_NAMESPACE = uuid.UUID("5d0e7c1e-3f0a-4a57-9a56-2f1d1c3c8a10")
 NUMBER_DOUBLE = "$numberDouble"
 _NON_FINITE = {"NaN": math.nan, "Infinity": math.inf, "-Infinity": -math.inf}
+_SURROGATE = re.compile("[\ud800-\udfff]")
 
 
 class Signal(pydantic.BaseModel):
@@ -39,14 +41,21 @@ class Signal(pydantic.BaseModel):
     data: dict[str, Any] | None = None
 
     def to_json(self) -> str:
-        """One line of strict JSON: the spec's form over HTTP, and a line of a signals file."""
-        return json.dumps(
-            self.model_dump(exclude_none=True), allow_nan=False, separators=(",", ":"), ensure_ascii=False
-        )
+        """One line of strict JSON: the spec's form over HTTP, and a line of a signals file.
+
+        The line is always text UTF-8 can hold. Half of a surrogate pair on its own (a tool can
+        return one) cannot be UTF-8, so a signal holding one is written with `\\u` escapes.
+        """
+        body = self.model_dump(exclude_none=True)
+        line = json.dumps(body, allow_nan=False, separators=(",", ":"), ensure_ascii=False)
+        if _SURROGATE.search(line):
+            line = json.dumps(body, allow_nan=False, separators=(",", ":"), ensure_ascii=True)
+        return line
 
     @classmethod
     def from_json(cls, line: str | bytes) -> Signal:
-        return cls.model_validate_json(line)
+        # Python's parser, not pydantic's, which refuses the escape of half a surrogate pair.
+        return cls.model_validate(json.loads(line))
 
 
 def encode_body(value: Any) -> Any:

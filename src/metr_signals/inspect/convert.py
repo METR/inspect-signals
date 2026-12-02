@@ -90,14 +90,14 @@ def final_events(signals: list[Signal]) -> list[Event]:
     return expand_events(_events.validate_python(list(latest.values())), pools)
 
 
-def log_from_signals(signals: Iterable[Signal]) -> EvalLog:
-    """Rebuild the log of the one task these signals are about.
+def logs_from_signals(signals: Iterable[Signal]) -> list[EvalLog]:
+    """Rebuild the log of every task these signals are about that has ended, in the order the tasks started.
 
     When `eval_set()` retries a task, or a restarted runner picks it up again, Inspect gives the
     new attempt a new eval id, runs only the samples that are not already in the log, and writes
-    one log holding the earlier attempt's samples and the new ones. So the log is: the last task
-    end, and for every sample id and epoch the last sample that ended, across all of the task's
-    attempts.
+    one log holding the earlier attempt's samples and the new ones. So a task's log is: its last
+    task end, and for every sample id and epoch the last sample that ended, across all of the
+    task's attempts.
 
     A restarted runner is a new source with its own numbering, so `sequence` cannot order one
     attempt against another. The order the signals are given in (the order they were written) does.
@@ -106,17 +106,23 @@ def log_from_signals(signals: Iterable[Signal]) -> EvalLog:
     for signal in signals:
         if signal.subject is not None:
             by_subject.setdefault(signal.subject, []).append(signal)
+    tasks = [group for subject, group in by_subject.items() if subject.startswith("task/")]
+    return [_task_log(task, by_subject) for task in tasks if any(name_of(s) == "task_end" for s in task)]
 
-    tasks = [subject for subject in by_subject if subject.startswith("task/")]
-    if len(tasks) != 1:
-        raise ValueError(f"signals of {len(tasks)} tasks; pass one task's signals")
-    task_ends = [s for s in by_subject[tasks[0]] if name_of(s) == "task_end"]
-    if not task_ends:
-        raise ValueError("no task_end signal: the task did not finish, or its end was not published")
-    log = EvalLog.model_validate(_body(task_ends[-1])["log"])
+
+def log_from_signals(signals: Iterable[Signal]) -> EvalLog:
+    """`logs_from_signals` for signals that are about one task."""
+    logs = logs_from_signals(signals)
+    if len(logs) != 1:
+        raise ValueError(f"signals of {len(logs)} tasks that ended; logs_from_signals rebuilds each of them")
+    return logs[0]
+
+
+def _task_log(task: list[Signal], by_subject: dict[str, list[Signal]]) -> EvalLog:
+    log = EvalLog.model_validate(_body([s for s in task if name_of(s) == "task_end"][-1])["log"])
 
     # Each attempt at the task has its own eval id; the task's start signals give their order.
-    starts = [s for s in by_subject[tasks[0]] if name_of(s) == "task_start"]
+    starts = [s for s in task if name_of(s) == "task_start"]
     attempt_of = {_body(s)["eval_id"]: n for n, s in enumerate(starts)}
 
     latest: dict[tuple[str | int, int], tuple[dict[str, Any], list[Signal]]] = {}

@@ -20,7 +20,7 @@ from typing import Any, override
 
 from inspect_ai.event import Event, ModelEvent
 from inspect_ai.hooks import Hooks, RunEnd, SampleAttemptEnd, SampleAttemptStart, SampleEnd, TaskEnd, TaskStart
-from inspect_ai.log import transcript
+from inspect_ai.log import Transcript, read_eval_log_async, transcript
 
 from metr_signals.inspect.produce import InspectSignals, SampleEvents, local_publisher, runner_publisher
 from metr_signals.signal import Signal
@@ -54,7 +54,10 @@ class SignalHooks(Hooks):
     def __init__(self) -> None:
         self._out: Buffered | None = None
         self._runs: dict[str, InspectSignals] = {}
+        self._log_images: dict[str, bool] = {}  # eval id -> the task's `log_images`
+        # By sample uuid, from a sample's first hook call to its `on_sample_end`.
         self._samples: dict[str, SampleEvents] = {}
+        self._following: dict[str, Transcript] = {}
         self._unsubscribe: dict[str, Callable[[], None]] = {}
         self._retried_text: dict[str, dict[str, str]] = {}
 
@@ -82,22 +85,18 @@ class SignalHooks(Hooks):
             self._runs[run_id] = InspectSignals(publisher, run_id, eval_set_id)
         return self._runs[run_id]
 
-    @override
-    async def on_task_start(self, data: TaskStart) -> None:
-        self._put([self._run(data.run_id, data.eval_set_id).task_start(data.spec, data.plan)])
+    def _follow(self, run: InspectSignals, eval_id: str, sample_id: str) -> None:
+        """Publish what the sample's current transcript holds, and each event it records from here on.
 
-    @override
-    async def on_task_end(self, data: TaskEnd) -> None:
-        self._put([self._run(data.run_id, data.eval_set_id).task_end(data.log)])
-        await self._flush()
-
-    @override
-    async def on_sample_attempt_start(self, data: SampleAttemptStart) -> None:
-        run = self._run(data.run_id, data.eval_set_id)
-        self._put([run.sample_attempt_start(data.eval_id, data.sample_id, data.attempt, _now())])
+        Each attempt at a sample has a transcript of its own. Does nothing for one already followed.
+        """
+        current = transcript()
+        if self._following.get(sample_id) is current:
+            return
+        self._stop_following(sample_id)
+        self._following[sample_id] = current
         # One per sample, not per attempt: a message keeps its index across attempts.
-        events = self._samples.setdefault(data.sample_id, SampleEvents(run, data.sample_id))
-        sample_transcript = transcript()
+        events = self._samples.setdefault(sample_id, SampleEvents(run, sample_id, self._log_images.get(eval_id, True)))
 
         def recorded(event: Event) -> None:
             if isinstance(event, ModelEvent) and event.call is not None:
@@ -106,25 +105,51 @@ class SignalHooks(Hooks):
                 # first carries it, so put the text back in every report.
                 call = event.call.model_copy(
                     update={
-                        "request": _text_back(event.call.request, sample_transcript.attachments),
-                        "response": _text_back(event.call.response, sample_transcript.attachments),
+                        "request": _text_back(event.call.request, current.attachments),
+                        "response": _text_back(event.call.response, current.attachments),
                     }
                 )
                 event = event.model_copy(update={"call": call})
             self._put(events.signals(event))
 
-        # What Inspect recorded before calling this hook (the init span, sample_init, sandbox setup).
-        for event in sample_transcript.events:
+        for event in current.events:
             recorded(event)
-        self._unsubscribe[data.sample_id] = sample_transcript.subscribe(recorded)
+        self._unsubscribe[sample_id] = current.subscribe(recorded)
+
+    def _stop_following(self, sample_id: str) -> None:
+        unsubscribe = self._unsubscribe.pop(sample_id, None)
+        if unsubscribe is not None:
+            unsubscribe()
+            # An event that never completed: the last report held for it.
+            self._put(self._samples[sample_id].unfinished())
+
+    @override
+    async def on_task_start(self, data: TaskStart) -> None:
+        self._log_images[data.spec.eval_id] = data.spec.config.log_images is not False
+        self._put([self._run(data.run_id, data.eval_set_id).task_start(data.spec, data.plan)])
+
+    @override
+    async def on_task_end(self, data: TaskEnd) -> None:
+        self._log_images.pop(data.eval_id, None)
+        log = data.log
+        if log.location:
+            # The log Inspect hands over loads its reductions the first time they are looked at,
+            # by reading the whole file, every sample, on this event loop without awaiting. The
+            # file's header has them and is a small read.
+            log = await read_eval_log_async(log.location, header_only=True)
+        self._put([self._run(data.run_id, data.eval_set_id).task_end(log)])
+        await self._flush()
+
+    @override
+    async def on_sample_attempt_start(self, data: SampleAttemptStart) -> None:
+        run = self._run(data.run_id, data.eval_set_id)
+        self._put([run.sample_attempt_start(data.eval_id, data.sample_id, data.attempt, _now())])
+        # Inspect has already recorded the init span, sample_init and the sandbox's setup.
+        self._follow(run, data.eval_id, data.sample_id)
 
     @override
     async def on_sample_attempt_end(self, data: SampleAttemptEnd) -> None:
-        unsubscribe = self._unsubscribe.pop(data.sample_id, None)
-        if unsubscribe is not None:
-            unsubscribe()
-        if data.sample_id in self._samples:
-            self._put(self._samples[data.sample_id].unfinished())
+        self._stop_following(data.sample_id)
         if data.will_retry:
             # Inspect keeps a few of this attempt's events on the finished sample (error_retries),
             # with long strings of their provider calls still swapped for references to text on
@@ -137,7 +162,14 @@ class SignalHooks(Hooks):
 
     @override
     async def on_sample_end(self, data: SampleEnd) -> None:
+        run = self._run(data.run_id, data.eval_set_id)
+        # An attempt that fails while its sandbox is being set up has no attempt start or end,
+        # and its transcript is the sample's last. Publish what it holds.
+        self._follow(run, data.eval_id, data.sample_id)
+        self._stop_following(data.sample_id)
+        self._following.pop(data.sample_id, None)
         self._samples.pop(data.sample_id, None)
+
         sample = data.sample
         retried_text = self._retried_text.pop(data.sample_id, None)
         if retried_text:
@@ -147,12 +179,17 @@ class SignalHooks(Hooks):
             # sample without its custom timelines. They are still on the transcript, and a
             # timeline is written as a list of event uuids, so it is small.
             sample = sample.model_copy(update={"timelines": list(transcript().timelines)})
-        self._put([self._run(data.run_id, data.eval_set_id).sample_end(data.eval_id, sample)])
+        self._put([run.sample_end(data.eval_id, sample, self._log_images.get(data.eval_id, True))])
         await self._flush()
 
     @override
     async def on_run_end(self, data: RunEnd) -> None:
         self._runs.pop(data.run_id, None)
+        # A sample cut short with the run never reaches on_sample_end.
+        for sample_id in list(self._unsubscribe):
+            self._stop_following(sample_id)
+        for kept in (self._samples, self._following, self._retried_text, self._log_images):
+            kept.clear()
         if self._out is not None:
             out, self._out = self._out, None
             await out.close()

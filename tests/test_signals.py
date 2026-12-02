@@ -12,9 +12,10 @@ import signal as os_signal
 import subprocess
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
+import inspect_ai._util._async as inspect_async
 import pytest
 from inspect_ai import eval as inspect_eval
 from inspect_ai import eval_set
@@ -23,13 +24,23 @@ from inspect_ai.model import get_model
 
 import metr_signals.inspect._registry  # noqa: F401  registers the hook when the package isn't installed
 from metr_signals import Signal, read_signals
-from metr_signals.inspect import check_log, log_from_signals, signals_from_log
+from metr_signals.inspect import check_log, log_from_signals, logs_from_signals, signals_from_log
 from metr_signals.inspect.compare import compare_meaning, compare_stored
 from metr_signals.inspect.hook import SignalHooks
-from metr_signals.inspect.produce import name_of
+from metr_signals.inspect.produce import IMAGE_REMOVED, name_of
 from tests import tasks
 
 REPO = Path(__file__).parent.parent
+
+
+@pytest.fixture(autouse=True)
+def the_hook_never_makes_inspect_read_a_log_inside_its_event_loop() -> Iterator[None]:
+    """A log Inspect hands a hook reads its whole file, without awaiting, when some of its fields
+    are looked at. Inspect does that by re-entering its running event loop, which blocks every
+    sample for as long as the read takes, and the first time can crash the run. This flag is the
+    one sign Inspect leaves that it happened."""
+    yield
+    assert not inspect_async._initialised_nest_asyncio
 
 
 def not_json(constant: str) -> None:
@@ -226,11 +237,14 @@ def test_a_run_on_trio(tmp_path: Path) -> None:
     signals = read_signals(live)
     no_gaps(signals)
     assert [name_of(s) for s in signals].count("sample_end") == 2
-    assert compare_meaning(max(log_dir.glob("*.eval")), rebuilt_from(live, tmp_path)) == {}
+    final = max(log_dir.glob("*.eval"))
+    assert compare_meaning(final, rebuilt_from(live, tmp_path)) == {}
+    # A solver wrote down which backend it ran on.
+    assert {(sample.metadata or {})["async_backend"] for sample in read_eval_log(str(final)).samples or []} == {"trio"}
 
 
 def test_a_destination_that_cannot_be_written_does_not_stop_the_run(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     not_a_directory = tmp_path / "a-file"
     not_a_directory.write_text("")
@@ -245,9 +259,67 @@ def test_a_destination_that_cannot_be_written_does_not_stop_the_run(
         log_format="eval",
         display="none",
     )
-    # Each sample, the task and the run wait `flush_seconds` for their signals, then carry on.
+    # The samples (together), the task and the run each wait `flush_seconds` for their signals,
+    # then carry on.
     assert logs[0].status == "success" and len(logs[0].samples or []) == 2
-    assert time.monotonic() - started < 30
+    assert 2 * 0.2 <= time.monotonic() - started < 30
+    assert "signals not written" in caplog.text and "Not a directory" in caplog.text
+
+
+def test_two_tasks_in_one_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    live = tmp_path / "signals"
+    monkeypatch.setenv("METR_SIGNALS_TO", str(live))
+    logs = inspect_eval(
+        [tasks.small_task("one"), tasks.small_task("two")],
+        model=get_model("mockllm/model", custom_outputs=tasks.scripted_small),
+        log_dir=str(tmp_path / "logs"),
+        log_format="eval",
+        display="none",
+        max_tasks=2,
+    )
+    signals = read_signals(live)
+    no_gaps(signals)
+    rebuilt = {log.eval.task: log for log in logs_from_signals(signals)}
+    assert rebuilt.keys() == {"one", "two"}
+    for log in logs:
+        mine = tmp_path / f"{log.eval.task}.eval"
+        write_eval_log(rebuilt[log.eval.task], str(mine))
+        assert compare_meaning(Path(log.location), mine) == {}
+
+
+@pytest.mark.parametrize("log_images", [True, False])
+def test_samples_that_go_the_ways_a_real_run_can(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, log_images: bool
+) -> None:
+    live = tmp_path / "signals"
+    monkeypatch.setenv("METR_SIGNALS_TO", str(live))
+    logs = inspect_eval(
+        tasks.odd_task(),
+        model=get_model("mockllm/model", custom_outputs=tasks.scripted_odd),
+        log_dir=str(tmp_path / "logs"),
+        log_format="eval",
+        display="none",
+        fail_on_error=False,
+        log_images=log_images,
+    )
+    signals = read_signals(live)
+    no_gaps(signals)
+    ends = {(s.data or {})["sample"]["id"]: s for s in signals if name_of(s) == "sample_end"}
+    assert ends.keys() == {"plain", "setup-fails", "image", "torn-text"}
+    assert compare_meaning(Path(logs[0].location), rebuilt_from(live, tmp_path)) == {}
+
+    # The sandbox's setup script failed, so Inspect called no attempt hook for the sample. Its
+    # events are published all the same.
+    failed = [name_of(s) for s in signals if s.subject == ends["setup-fails"].subject]
+    assert "sample_attempt_start" not in failed and {"sample_init", "error"} <= set(failed)
+
+    # With `log_images` off Inspect keeps images out of its log, and they are kept out of signals.
+    written = "".join(path.read_text() for path in live.glob("*.jsonl"))
+    assert (tasks.IMAGE in written) == log_images
+    assert (IMAGE_REMOVED in written) != log_images
+
+    # The tool result that is half a surrogate pair is in the file, which is still UTF-8.
+    assert "half an emoji: \\ud83d" in written
 
 
 def test_signals_under_a_hawk_job_have_the_keys_the_bus_will_check(

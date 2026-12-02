@@ -17,15 +17,18 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import io
+import json
 import logging
 import threading
+import time
 import uuid
 from collections import deque
 from collections.abc import AsyncIterator, Iterator, Sequence
 from pathlib import Path
-from typing import IO, Protocol, runtime_checkable
+from typing import Protocol, runtime_checkable
 
-import anyio.to_thread
+import anyio
 
 from metr_signals.signal import Signal
 
@@ -52,7 +55,7 @@ class Writer(Protocol):
         """Hand over signals, in order. Returns once the destination has every one of them.
 
         What "has" means is the writer's to say (a file: the operating system has the bytes).
-        Raises `SignalsNotWritten` naming the ones it does not have.
+        Raises `SignalsNotWritten` naming the ones it does not have, and nothing else.
         """
         ...
 
@@ -84,26 +87,48 @@ class Reader(Protocol):
 
 
 class DirectoryWriter:
-    """JSON Lines files in a local directory, one file per writer, a line per signal.
+    """JSON Lines files in a local directory, a line per signal.
 
     A file is named by the time the writer started and a random token, so a directory's files
     sort in the order they were started and two writers never share a file.
+
+    A write that fails part-way (a full disk) can leave half a line in the file. The batch is
+    reported unwritten, and the next write ends that half line before it adds its own. So a file
+    can hold a line that is not JSON and a signal twice; `DirectoryReader` passes over both.
     """
 
     def __init__(self, directory: str | Path) -> None:
         self.directory = Path(directory)
-        self._file: IO[str] | None = None
+        self._file: io.FileIO | None = None
+        self._half_line = False
 
     async def write(self, signals: Sequence[Signal]) -> None:
+        lines: list[bytes] = []
+        taken: list[Signal] = []
+        rejected: list[Signal] = []
+        for signal in signals:
+            try:
+                lines.append(signal.to_json().encode() + b"\n")
+                taken.append(signal)
+            except ValueError:
+                # Not JSON, or not text UTF-8 can hold. Sending it again would not help.
+                rejected.append(signal)
         try:
             if self._file is None:
                 self.directory.mkdir(parents=True, exist_ok=True)
                 started = datetime.datetime.now(datetime.UTC).strftime("%Y%m%dT%H%M%S.%fZ")
-                self._file = (self.directory / f"{started}-{uuid.uuid4().hex[:8]}.jsonl").open("a")
-            self._file.write("".join(signal.to_json() + "\n" for signal in signals))
-            self._file.flush()
+                path = self.directory / f"{started}-{uuid.uuid4().hex[:8]}.jsonl"
+                # Unbuffered, so what a failed write left in the file is all there is of it.
+                self._file = path.open("ab", buffering=0)
+            left = memoryview((b"\n" if self._half_line else b"") + b"".join(lines))
+            self._half_line = True
+            while left:
+                left = left[self._file.write(left) :]
+            self._half_line = False
         except OSError as error:
-            raise SignalsNotWritten(signals, str(error)) from error
+            raise SignalsNotWritten(taken, str(error), rejected) from error
+        if rejected:
+            raise SignalsNotWritten([], "not JSON", rejected)
 
     async def close(self) -> None:
         if self._file is not None:
@@ -116,12 +141,24 @@ class DirectoryReader:
         self.directory = Path(directory)
 
     def signals(self) -> Iterator[Signal]:
+        latest: dict[str, str] = {}  # source -> the last sequence read from it
         for path in sorted(self.directory.glob("*.jsonl")):
-            with path.open() as file:
+            with path.open("rb") as file:
                 for line in file:
-                    # A writer killed mid-line leaves a last line with no newline: not a signal.
-                    if line.endswith("\n"):
-                        yield Signal.from_json(line)
+                    # A writer that was killed mid-line leaves a last line with no end, and one
+                    # that ran out of disk leaves half a line it ended later. Neither is JSON
+                    # (part of a JSON object never is), and neither is a signal.
+                    if not line.endswith(b"\n") or not line.strip():
+                        continue
+                    try:
+                        signal = Signal.from_json(line)
+                    except (json.JSONDecodeError, UnicodeDecodeError):
+                        continue
+                    # A writer whose write failed part-way writes the whole batch again.
+                    if signal.sequence <= latest.get(signal.source, ""):
+                        continue
+                    latest[signal.source] = signal.sequence
+                    yield signal
 
     async def read(self) -> AsyncIterator[Signal]:
         for signal in self.signals():
@@ -137,28 +174,35 @@ class Buffered:
 
     The inner writer runs on the thread's own asyncio loop, whatever the caller runs on, so the
     caller's loop never waits on a destination and may be asyncio or trio. This is how
-    OpenTelemetry's batch processors send.
+    OpenTelemetry's batch processors send. `flush` waits without holding a thread.
+
+    If the inner writer raises anything but `SignalsNotWritten`, the thread stops, and from then
+    on `put` and `flush` raise at once: the stream ends where it can be seen.
     """
 
     def __init__(self, inner: Writer, retry_after: float = 1.0, close_seconds: float = 5.0) -> None:
         self.inner = inner
         self.retry_after = retry_after
         self.close_seconds = close_seconds
-        self._pending: deque[Signal] = deque()
-        self._accepted = 0
-        self._settled = 0  # written or rejected
+        # Each signal with the number `put` gave it, lowest first: ones sent again keep theirs.
+        self._pending: deque[tuple[int, Signal]] = deque()
+        self._next = 0
         self._rejected: list[Signal] = []
         self._failure: str | None = None
-        self._closing = False
+        self._closing = False  # `put` refuses
+        self._stop = False  # the thread is to exit
+        self._stopped = False  # the thread has exited
         self._changed = threading.Condition()
         self._thread: threading.Thread | None = None
 
     def put(self, signals: Sequence[Signal]) -> None:
         with self._changed:
-            if self._closing:
-                raise SignalsNotWritten(signals, "the writer is closed")
-            self._pending.extend(signals)
-            self._accepted += len(signals)
+            if self._closing or self._stopped:
+                reason = "the writer is closed" if self._closing else "the sending thread stopped"
+                raise SignalsNotWritten(signals, reason)
+            for signal in signals:
+                self._pending.append((self._next, signal))
+                self._next += 1
             if self._thread is None:
                 self._thread = threading.Thread(target=self._send, name="metr-signals", daemon=True)
                 self._thread.start()
@@ -168,60 +212,73 @@ class Buffered:
         self.put(signals)
 
     async def flush(self, timeout: float | None = None) -> None:
-        await anyio.to_thread.run_sync(self._wait, timeout, abandon_on_cancel=True)
+        with self._changed:
+            target = self._next
+        deadline = None if timeout is None else time.monotonic() + timeout
+        pause = 0.001
+        while not self._written_before(target, deadline is not None and time.monotonic() >= deadline):
+            await anyio.sleep(pause)
+            pause = min(2 * pause, 0.05)
 
     async def close(self) -> None:
         """Waits up to `close_seconds` for what is left to be written, then stops the thread."""
+        with self._changed:
+            self._closing = True
         try:
             await self.flush(self.close_seconds)
         finally:
             with self._changed:
-                self._closing = True
+                self._stop = True
                 self._changed.notify_all()
-            if self._thread is not None:
-                await anyio.to_thread.run_sync(self._thread.join)
+            # The thread closes the inner writer on its way out. It is a daemon, so one stuck
+            # in a write that never returns is left behind.
+            deadline = time.monotonic() + 1
+            while self._thread is not None and self._thread.is_alive() and time.monotonic() < deadline:
+                await anyio.sleep(0.005)
 
-    def _wait(self, timeout: float | None) -> None:
+    def _written_before(self, target: int, out_of_time: bool) -> bool:
+        """Whether every signal `put` numbered below `target` has been written or rejected."""
         with self._changed:
-            target = self._accepted
-            arrived = self._changed.wait_for(lambda: self._settled >= target, timeout)
+            waiting = bool(self._pending) and self._pending[0][0] < target
+            if waiting and not out_of_time and not self._stopped:
+                return False
             rejected, self._rejected = self._rejected, []
-            if not arrived:
-                reason = self._failure or f"not written within {timeout} s"
-                raise SignalsNotWritten(list(self._pending), reason, rejected)
-            if rejected:
-                raise SignalsNotWritten([], self._failure or "rejected", rejected)
+            if waiting or rejected:
+                unwritten = [signal for number, signal in self._pending if number < target]
+                stopped = "the sending thread stopped" if self._stopped else None
+                raise SignalsNotWritten(unwritten, self._failure or stopped or "not written in time", rejected)
+            return True
 
     def _send(self) -> None:
         loop = asyncio.new_event_loop()
         try:
             while True:
                 with self._changed:
-                    self._changed.wait_for(lambda: bool(self._pending) or self._closing)
-                    if self._closing:
+                    self._changed.wait_for(lambda: bool(self._pending) or self._stop)
+                    if self._stop:
                         break
                     batch = list(self._pending)
-                unwritten: Sequence[Signal] = ()
+                again: set[str] = set()
                 rejected: Sequence[Signal] = ()
                 reason = None
                 try:
-                    loop.run_until_complete(self.inner.write(batch))
+                    loop.run_until_complete(self.inner.write([signal for _, signal in batch]))
                 except SignalsNotWritten as error:
-                    unwritten, rejected, reason = error.unwritten, error.rejected, error.reason
+                    again, rejected, reason = {signal.id for signal in error.unwritten}, error.rejected, error.reason
                     logger.warning("signals not written: %s", error)
                 with self._changed:
                     for _ in batch:
                         self._pending.popleft()
-                    self._pending.extendleft(reversed(unwritten))
-                    self._settled += len(batch) - len(unwritten)
+                    self._pending.extendleft(reversed([entry for entry in batch if entry[1].id in again]))
                     self._rejected.extend(rejected)
                     self._failure = reason
-                    self._changed.notify_all()
-                    if unwritten:
-                        self._changed.wait_for(lambda: self._closing, self.retry_after)
+                    if again:
+                        self._changed.wait_for(lambda: self._stop, self.retry_after)
             if isinstance(self.inner, Closer):
                 loop.run_until_complete(self.inner.close())
         finally:
+            with self._changed:
+                self._stopped = True
             loop.close()
 
 

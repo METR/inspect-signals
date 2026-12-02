@@ -1,10 +1,10 @@
 """metr-signals: look at signals, convert between logs and signals, and check nothing is lost.
 
 metr-signals show [--follow] <directory>         one line per signal, in the order written
-metr-signals compare <log.eval> <directory>      rebuild the log from the signals and list what differs
+metr-signals compare <log.eval> <directory>      rebuild the log's task from the signals and list what differs
 metr-signals check <log.eval> [<log.eval> ...]   each sample to signals and back; lists what differs
 metr-signals from-log <log.eval> <directory>     write a log's signals to a directory
-metr-signals to-log <directory> <out.eval>       rebuild a log from a directory of signals
+metr-signals to-log <directory> <out-directory>  rebuild a log for each task the signals are about
 """
 
 from __future__ import annotations
@@ -17,11 +17,11 @@ import tempfile
 import time
 from pathlib import Path
 
-from inspect_ai.log import write_eval_log
+from inspect_ai.log import read_eval_log, write_eval_log
 
 from metr_signals.inspect.check import check_log
 from metr_signals.inspect.compare import compare_meaning
-from metr_signals.inspect.convert import log_from_signals, signals_from_log
+from metr_signals.inspect.convert import logs_from_signals, signals_from_log
 from metr_signals.inspect.produce import name_of
 from metr_signals.signal import Signal
 from metr_signals.writers import DirectoryWriter, read_signals
@@ -62,9 +62,16 @@ def _show(directory: str, follow: bool) -> None:
 
 
 def _compare(log: str, directory: str) -> bool:
+    task_id = read_eval_log(log, header_only=True).eval.task_id
+    rebuilt_logs = [
+        rebuilt for rebuilt in logs_from_signals(read_signals(directory)) if rebuilt.eval.task_id == task_id
+    ]
+    if not rebuilt_logs:
+        print(f"no signals in {directory} for a finished task {task_id}")
+        return False
     with tempfile.TemporaryDirectory() as folder:
         rebuilt = Path(folder) / "rebuilt.eval"
-        write_eval_log(log_from_signals(read_signals(directory)), str(rebuilt))
+        write_eval_log(rebuilt_logs[0], str(rebuilt))
         differing = compare_meaning(Path(log), rebuilt)
     print(json.dumps(differing, indent=2) if differing else "the same: every field, and the events in the same order")
     return not differing
@@ -89,7 +96,7 @@ def main() -> None:
     from_log.add_argument("--job", help="the Hawk job the log belongs to, if any")
     to_log = commands.add_parser("to-log")
     to_log.add_argument("directory")
-    to_log.add_argument("out")
+    to_log.add_argument("out", help="a directory; one <task id>.eval is written per task")
     args = parser.parse_args()
 
     if args.command == "show":
@@ -100,16 +107,23 @@ def main() -> None:
         clean = True
         for path in args.logs:
             report = check_log(path)
+            # A sample with no uuid cannot be a stream, so it counts against the log.
             clean = clean and not (
-                report["samples_that_differ"] or report["samples_that_failed"] or report["header_differing_paths"]
+                report["samples_that_differ"]
+                or report["samples_that_failed"]
+                or report["samples_without_uuid"]
+                or report["header_differing_paths"]
             )
             print(json.dumps(report))
         sys.exit(0 if clean else 1)
     if args.command == "from-log":
         print(asyncio.run(_write(args.log, args.directory, args.job)), "signals")
     if args.command == "to-log":
-        write_eval_log(log_from_signals(read_signals(args.directory)), args.out)
-        print("wrote", args.out)
+        Path(args.out).mkdir(parents=True, exist_ok=True)
+        for log in logs_from_signals(read_signals(args.directory)):
+            out = Path(args.out) / f"{log.eval.task_id}.eval"
+            write_eval_log(log, str(out))
+            print("wrote", out)
 
 
 if __name__ == "__main__":
