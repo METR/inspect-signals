@@ -124,7 +124,7 @@ class Failure:
 
 class Processor(Protocol):  # what a publisher hands signals to
     def emit(self, signal: Signal) -> None: ...  # called where the publisher cannot wait
-    async def force_flush(self, timeout: float | None = None) -> bool: ...  # True once all emitted before it are written
+    async def force_flush(self, timeout: float | None = None) -> bool: ...  # True once all are written
     async def shutdown(self) -> None: ...
 
 
