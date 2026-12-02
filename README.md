@@ -11,7 +11,7 @@ A signal is a CloudEvents 1.0 event. Its keys are defined in METR's [event spec]
 ```
 uv sync
 just demo    # a scripted eval with the hook on; prints each signal as it is written
-just test    # 19 tests, about a minute
+just test    # 20 tests, a little over a minute
 ```
 
 `just demo` prints one line per signal while the eval runs: the stream, the signal's number in it, its type, and what it is about. Each sample's `slow_double` tool call takes three seconds, and its first signal is on screen for all of them:
@@ -60,7 +60,7 @@ A model call is three signals because Inspect reports a finished call twice: onc
 | `METR_SIGNALS_JOB` | The Hawk job the run belongs to. With it every `source` starts `/runner/<job>/`, and signals carry `job` and `dataclassification: restricted`. Without it `source` starts `/inspect/` and signals are `internal`. |
 | `INSPECT_REQUIRED_HOOKS=metr_signals/signals` | Inspect's own setting: the eval fails at startup if the hook is missing. |
 
-A directory holds JSON Lines files, one file per run, one signal per line. When the eval's `log_images` is off, Inspect keeps images out of its log and the hook keeps them out of signals the same way.
+A directory holds JSON Lines files, one file per run, one signal per line. When the eval's `log_images` is off, Inspect keeps images out of its log and the hook keeps them out of signals.
 
 ## How Inspect fills the spec's keys
 
@@ -154,8 +154,9 @@ Each test in `tests/test_signals.py` runs a scripted eval (no provider is called
 | A task retried by `eval_set()` | The second attempt runs only the failed sample. |
 | A run killed and started again | `SIGKILL` while a tool call is in progress; the tool call's first signal is already in the file. |
 | A sample resumed from a checkpoint | `SIGKILL` in an agent's third turn. Inspect resumes the sample under a new uuid, so it is a new stream; the events restored from the checkpoint are in it under the ids they had in the killed run. |
+| A sample retried from a checkpoint in the same run | The retry keeps the sample's uuid and starts with events the first attempt recorded. Each attempt is published whole. |
 | A run on trio | Inspect's other async backend. |
-| Two tasks in one run | Each task's log is rebuilt from the one directory. |
+| Two tasks in one run | Each task's log is rebuilt from the one directory, in Python and through `metr-signals compare`, `check` and `to-log`. |
 | Samples that go the ways a real run can, with `log_images` on and off | A sandbox whose setup script fails, so Inspect calls no attempt hook for the sample; an image in the input; a tool result that is half a surrogate pair, which UTF-8 cannot hold. |
 | A destination that cannot be written | The run succeeds, and the failure is logged. |
 | Signals under a Hawk job | `job`, `dataclassification`, and the `source` and `type` prefixes the bus will hold a runner to; `source` within EventBridge's 128 characters. |
@@ -165,11 +166,12 @@ Each test in `tests/test_signals.py` runs a scripted eval (no provider is called
 
 Also run on 2026-12-02, outside the test suite:
 
-- `metr-signals check`'s round trip over 10,338 recent production samples (1,333 log files from 245 eval sets, 8.2 million signals, the largest 46 MB): none differed.
+- `metr-signals check`'s round trip over 10,338 recent production samples (1,333 log files from 245 eval sets, 8.2 million signals, the largest 46 MB): none differed. This ran on commit `3dd51ff`; the commit after it changed the live hook and the directory reader, which the check does not use.
 - Three live runs against real providers with the hook on: a lead agent with a hand-off sub-agent, a sub-agent as a tool and parallel tool calls, on Claude Haiku 4.5 and on GPT-5 mini, and Claude Code through the sandbox bridge with Hawk's bounded-transcript setting. Each rebuilt log was the same as Inspect's, and every tool call and model call had a first signal written while it was in progress.
 
 ## Not done
 
 - No run on Hawk with this code. The runner needs an Inspect build with the two changes.
 - `Buffered` has no limit on what it holds while a destination is down.
+- With `log_images` off, a signal has every base64 data URI replaced. Inspect replaces images and other media and leaves a data URI that is plain text (a tool's text result, a score's answer or metadata, a sample's metadata), so there a rebuilt log holds the placeholder where Inspect's holds the data URI. Matching Inspect exactly needs its own walker, which is private.
 - A log written before Inspect 0.3.113 (July 2025) has events without ids, and one from before 0.3.70 (February 2025) has samples without them. Both are refused with that reason, and `metr-signals check` fails them.
