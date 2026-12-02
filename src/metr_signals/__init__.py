@@ -1,34 +1,36 @@
 """Signals: the type, and where they go. Importing this does not import Inspect; `metr_signals.inspect` does."""
 
-from metr_signals.signal import Publisher, Signal, decode_body, encode_body
-from metr_signals.writers import (
-    Buffered,
-    Closer,
+from metr_signals.exporters import (
+    DirectoryExporter,
+    DirectoryPayloads,
     DirectoryReader,
-    DirectoryWriter,
-    Flusher,
-    Limited,
+    Exporter,
+    Failure,
+    Offload,
+    PayloadStore,
     Reader,
-    SignalsNotWritten,
-    Writer,
-    open_writer,
+    open_exporter,
     read_signals,
 )
+from metr_signals.processors import Processor, SimpleProcessor, open_processor
+from metr_signals.signal import Publisher, Signal, decode_body, encode_body
 
 __all__ = [
-    "Buffered",
-    "Closer",
+    "DirectoryExporter",
+    "DirectoryPayloads",
     "DirectoryReader",
-    "DirectoryWriter",
-    "Flusher",
-    "Limited",
+    "Exporter",
+    "Failure",
+    "Offload",
+    "PayloadStore",
+    "Processor",
     "Publisher",
     "Reader",
     "Signal",
-    "SignalsNotWritten",
-    "Writer",
+    "SimpleProcessor",
     "decode_body",
     "encode_body",
-    "open_writer",
+    "open_exporter",
+    "open_processor",
     "read_signals",
 ]

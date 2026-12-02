@@ -1,0 +1,253 @@
+"""Destinations for signals, and reading them back. Nothing here imports Inspect.
+
+    Exporter       export(signals) blocks until the destination has answered, and returns a
+                   Failure for each signal the destination does not have
+    PayloadStore   store() and get() for bodies too big for a destination
+    Offload        an exporter in front of another: moves the body of a signal over a size
+                   limit to a PayloadStore
+
+The names and the split from processors (processors.py) are OpenTelemetry's. This module ships
+them for a local directory: `DirectoryExporter`, `DirectoryPayloads` and `DirectoryReader`.
+Exporters for S3 and EventBridge come with the bus.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import datetime
+import hashlib
+import io
+import json
+import uuid
+from collections.abc import AsyncIterator, Iterator, Sequence
+from pathlib import Path
+from typing import Protocol
+
+from metr_signals.signal import Signal
+
+# The size at which the event spec moves a body to storage, so a directory holds what a bus will carry.
+DIRECTORY_MAX_SIGNAL_BYTES = 1_000_000
+
+
+@dataclasses.dataclass(frozen=True)
+class Failure:
+    """A signal the destination does not have.
+
+    `retriable`: sending the same signal again could work (the destination was down, full or
+    throttling). Otherwise the destination refused the signal, and would again.
+    """
+
+    signal: Signal
+    retriable: bool
+    reason: str
+
+
+class Exporter(Protocol):
+    def export(self, signals: Sequence[Signal]) -> list[Failure]:
+        """Send signals, in order. Blocks until the destination has answered.
+
+        Returns a failure for each signal the destination does not have; an empty list means it
+        has them all. What "has" means is the exporter's to say (a file: the operating system
+        has the bytes). Never called while another call is running.
+        """
+        ...
+
+    def shutdown(self) -> None: ...
+
+
+class PayloadStore(Protocol):
+    def store(self, payload: bytes) -> str:
+        """Keep a payload. Returns the pointer that finds it again, which goes in `dataref`."""
+        ...
+
+    def get(self, pointer: str) -> bytes: ...
+
+
+class Reader(Protocol):
+    def read(self) -> AsyncIterator[Signal]:
+        """Every signal at the source, in the order it was written."""
+        ...
+
+
+class DirectoryExporter:
+    """JSON Lines files in a local directory, a line per signal.
+
+    A file is named by the time the exporter started and a random token, so a directory's files
+    sort in the order they were started and two exporters never share a file.
+
+    A write that fails part-way (a full disk) can leave half a line in the file. The signals
+    whose lines are not whole in the file are reported as retriable failures, and the next write
+    ends the half line before it adds its own. So a file can hold a line that is not JSON, which
+    `DirectoryReader` passes over, and never holds a signal twice.
+    """
+
+    def __init__(self, directory: str | Path) -> None:
+        self.directory = Path(directory)
+        self._file: io.FileIO | None = None
+        self._half_line = False
+
+    def export(self, signals: Sequence[Signal]) -> list[Failure]:
+        failures: list[Failure] = []
+        lines: list[bytes] = []
+        taken: list[Signal] = []
+        for signal in signals:
+            try:
+                lines.append(signal.to_json().encode() + b"\n")
+                taken.append(signal)
+            except ValueError as error:
+                failures.append(Failure(signal, False, f"not JSON: {error}"))
+
+        ends_half_line = b"\n" if self._half_line else b""
+        data = ends_half_line + b"".join(lines)
+        written = 0
+        try:
+            if self._file is None:
+                self.directory.mkdir(parents=True, exist_ok=True)
+                started = datetime.datetime.now(datetime.UTC).strftime("%Y%m%dT%H%M%S.%fZ")
+                path = self.directory / f"{started}-{uuid.uuid4().hex[:8]}.jsonl"
+                # Unbuffered, so the count each write returns is what is in the file.
+                self._file = path.open("ab", buffering=0)
+            while written < len(data):
+                written += self._file.write(memoryview(data)[written:])
+            self._half_line = False
+        except OSError as error:
+            # Count the lines that are whole in the file; the signals after them go again.
+            whole, end = 0, len(ends_half_line)
+            while whole < len(lines) and end + len(lines[whole]) <= written:
+                end += len(lines[whole])
+                whole += 1
+            if written >= len(ends_half_line):
+                self._half_line = written > end
+            failures += [Failure(signal, True, str(error)) for signal in taken[whole:]]
+        return failures
+
+    def shutdown(self) -> None:
+        if self._file is not None:
+            self._file.close()
+            self._file = None
+
+
+class DirectoryPayloads:
+    """Payloads as files in `<directory>/bodies`, each named by the SHA-256 of its bytes.
+
+    A payload's pointer is its path from the directory, `bodies/<sha256>.json`, so a directory
+    of signals can be moved or copied whole.
+    """
+
+    FOLDER = "bodies"
+
+    def __init__(self, directory: str | Path) -> None:
+        self.directory = Path(directory)
+
+    def store(self, payload: bytes) -> str:
+        path = self.directory / self.FOLDER / f"{hashlib.sha256(payload).hexdigest()}.json"
+        if not path.exists():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            # Written under another name and then renamed, so a reader never finds half a payload.
+            partial = path.with_name(f"{path.name}.{uuid.uuid4().hex[:8]}.partial")
+            partial.write_bytes(payload)
+            partial.replace(path)
+        return f"{self.FOLDER}/{path.name}"
+
+    def get(self, pointer: str) -> bytes:
+        folder, _, name = pointer.partition("/")
+        if folder != self.FOLDER or not name or "/" in name or name.startswith("."):
+            raise ValueError(f"{pointer} is not a payload in this directory")
+        return (self.directory / folder / name).read_bytes()
+
+
+class Offload:
+    """An exporter in front of another, for a destination that limits a signal's size.
+
+    A signal whose JSON is longer than `max_signal_bytes` has its body stored in `payloads`
+    first, and goes on without `data`, with `dataref` and `datasha256` in its place. Every other
+    signal passes through as it is.
+    """
+
+    def __init__(self, inner: Exporter, max_signal_bytes: int, payloads: PayloadStore) -> None:
+        self.inner = inner
+        self.max_signal_bytes = max_signal_bytes
+        self.payloads = payloads
+
+    def export(self, signals: Sequence[Signal]) -> list[Failure]:
+        failures: list[Failure] = []
+        out: list[Signal] = []
+        for position, signal in enumerate(signals):
+            if signal.data is not None and self._too_long(signal):
+                try:
+                    lighter = signal.without_body(self.payloads.store(signal.body_bytes()))
+                except OSError as error:
+                    # Nothing after it goes either, so the destination gets signals in order.
+                    reason = f"a payload could not be stored: {error}"
+                    failures += [Failure(later, True, reason) for later in signals[position:]]
+                    break
+                if self._too_long(lighter):
+                    failures.append(Failure(signal, False, f"over {self.max_signal_bytes} bytes without its body"))
+                    continue
+                signal = lighter
+            out.append(signal)
+        # In terms of the signals this exporter was given, which still have their bodies.
+        given = {signal.id: signal for signal in signals}
+        failures += [
+            dataclasses.replace(failure, signal=given[failure.signal.id]) for failure in self.inner.export(out)
+        ]
+        return failures
+
+    def _too_long(self, signal: Signal) -> bool:
+        try:
+            return len(signal.to_json().encode()) > self.max_signal_bytes
+        except ValueError:
+            return False  # not JSON: for `inner` to refuse
+
+    def shutdown(self) -> None:
+        self.inner.shutdown()
+
+
+class DirectoryReader:
+    def __init__(self, directory: str | Path) -> None:
+        self.directory = Path(directory)
+
+    def signals(self, payloads: bool = True) -> Iterator[Signal]:
+        """The directory's signals in the order they were written.
+
+        A signal whose body was moved to storage comes back with it, unless `payloads` is false.
+        """
+        store = DirectoryPayloads(self.directory)
+        for signal in self._lines():
+            if payloads and signal.dataref is not None and signal.data is None:
+                signal = signal.with_body(store.get(signal.dataref))
+            yield signal
+
+    def _lines(self) -> Iterator[Signal]:
+        for path in sorted(self.directory.glob("*.jsonl")):
+            with path.open("rb") as file:
+                for line in file:
+                    # An exporter that was killed mid-line leaves a last line with no end, and
+                    # one that ran out of disk leaves half a line it ended later. Neither is JSON
+                    # (part of a JSON object never is), and neither is a signal.
+                    if not line.endswith(b"\n") or not line.strip():
+                        continue
+                    try:
+                        yield Signal.from_json(line)
+                    except (json.JSONDecodeError, UnicodeDecodeError):
+                        continue
+
+    async def read(self) -> AsyncIterator[Signal]:
+        for signal in self.signals():
+            yield signal
+
+
+def open_exporter(address: str) -> Exporter:
+    """The exporter for an address: what takes a signal of any size and gets it to that destination.
+
+    A local directory now. A bus's address comes with the bus.
+    """
+    if address.startswith(("s3://", "arn:", "http://", "https://")):
+        raise NotImplementedError(f"no exporter for {address} yet: only a local directory")
+    directory = address.removeprefix("file://")
+    return Offload(DirectoryExporter(directory), DIRECTORY_MAX_SIGNAL_BYTES, DirectoryPayloads(directory))
+
+
+def read_signals(address: str | Path, payloads: bool = True) -> list[Signal]:
+    """A local directory's signals, in the order they were written, bodies put back unless `payloads` is false."""
+    return list(DirectoryReader(str(address).removeprefix("file://")).signals(payloads))

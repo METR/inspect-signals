@@ -7,12 +7,18 @@ METR_SIGNALS_JOB  the Hawk job this run belongs to. Hawk knows it and Inspect do
 
 Events come from a subscription to each sample's transcript, which is how Inspect feeds its own
 log: the subscriber is called when an event is recorded, in progress or not, and again when it
-changes. It is called where it may not wait, so signals go into a `Buffered` writer, and the
-hook waits for them to be written when a sample ends, when a task ends and when the run ends.
+changes. It is an ordinary function that cannot await, so it hands each signal to a processor's
+`emit`.
+
+Where Inspect does await the hook, the hook waits until every signal emitted so far is written:
+before every model call, and at the end of each sample, each task and the run. So while signals
+cannot be written, no sample calls a model, and nothing ends with a signal unwritten. The wait
+has no timeout: the processor keeps exporting until the destination takes the signals.
 """
 
 from __future__ import annotations
 
+import collections
 import datetime
 import logging
 import os
@@ -20,12 +26,21 @@ from collections.abc import Callable, Mapping
 from typing import Any, override
 
 from inspect_ai.event import Event, ModelEvent
-from inspect_ai.hooks import Hooks, RunEnd, SampleAttemptEnd, SampleAttemptStart, SampleEnd, TaskEnd, TaskStart
+from inspect_ai.hooks import (
+    BeforeModelGenerate,
+    Hooks,
+    RunEnd,
+    SampleAttemptEnd,
+    SampleAttemptStart,
+    SampleEnd,
+    TaskEnd,
+    TaskStart,
+)
 from inspect_ai.log import Transcript, read_eval_log_async, transcript
 
 from metr_signals.inspect.produce import InspectSignals, SampleEvents, local_publisher, runner_publisher
+from metr_signals.processors import Processor, open_processor
 from metr_signals.signal import Signal
-from metr_signals.writers import Buffered, open_writer
 
 logger = logging.getLogger(__name__)
 
@@ -50,12 +65,10 @@ def _text_back(value: Any, attachments: Mapping[str, str]) -> Any:
 
 
 class SignalHooks(Hooks):
-    # How long the end of a sample, a task or the run waits for signals to be written before the
-    # hook gives up, Inspect logs the error, and the run carries on.
-    flush_seconds = 30.0
-
     def __init__(self) -> None:
-        self._out: Buffered | None = None
+        self._processor: Processor | None = None
+        self._waiting: collections.deque[Signal] = collections.deque()
+        self._emitting = False
         self._runs: dict[str, InspectSignals] = {}
         self._log_images: dict[str, bool] = {}  # eval id -> the task's `log_images`
         # By sample uuid, from a sample's first hook call to its `on_sample_end`.
@@ -72,14 +85,26 @@ class SignalHooks(Hooks):
     def needs_full_sample(self) -> bool:
         return False
 
-    def _put(self, signals: list[Signal]) -> None:
-        if self._out is None:
-            self._out = Buffered(open_writer(os.environ[TO_ENV]), close_seconds=self.flush_seconds)
-        self._out.put(signals)
+    def _emit(self, signals: list[Signal]) -> None:
+        if self._processor is None:
+            self._processor = open_processor(os.environ[TO_ENV])
+        # A warning logged while a signal is being emitted is itself an event of the sample, and
+        # Inspect reports it here before that `emit` returns. Its signal goes to the back of the
+        # line, so a stream's signals are emitted in the order they were numbered.
+        self._waiting.extend(signals)
+        if self._emitting:
+            return
+        self._emitting = True
+        try:
+            while self._waiting:
+                self._processor.emit(self._waiting.popleft())
+        finally:
+            self._emitting = False
 
-    async def _flush(self) -> None:
-        if self._out is not None:
-            await self._out.flush(self.flush_seconds)
+    async def _written(self) -> None:
+        """Wait, for as long as it takes, until every signal emitted so far is written."""
+        if self._processor is not None:
+            await self._processor.force_flush()
 
     def _run(self, run_id: str, eval_set_id: str | None) -> InspectSignals:
         if run_id not in self._runs:
@@ -114,7 +139,7 @@ class SignalHooks(Hooks):
                     }
                 )
                 event = event.model_copy(update={"call": call})
-            self._put(events.signals(event))
+            self._emit(events.signals(event))
 
         for event in current.events:
             recorded(event)
@@ -125,12 +150,18 @@ class SignalHooks(Hooks):
         if unsubscribe is not None:
             unsubscribe()
             # An event that never completed: the last report held for it.
-            self._put(self._samples[sample_id].unfinished())
+            self._emit(self._samples[sample_id].unfinished())
+
+    @override
+    async def on_before_model_generate(self, data: BeforeModelGenerate) -> None:
+        # Inspect awaits this before every model call, so here a sample stops while signals
+        # cannot be written.
+        await self._written()
 
     @override
     async def on_task_start(self, data: TaskStart) -> None:
         self._log_images[data.spec.eval_id] = data.spec.config.log_images is not False
-        self._put([self._run(data.run_id, data.eval_set_id).task_start(data.spec, data.plan)])
+        self._emit([self._run(data.run_id, data.eval_set_id).task_start(data.spec, data.plan)])
 
     @override
     async def on_task_end(self, data: TaskEnd) -> None:
@@ -149,14 +180,14 @@ class SignalHooks(Hooks):
                 reductions = None
         try:
             run = self._run(data.run_id, data.eval_set_id)
-            self._put([run.task_end(log.model_copy(update={"reductions": reductions}))])
+            self._emit([run.task_end(log.model_copy(update={"reductions": reductions}))])
         finally:
-            await self._flush()
+            await self._written()
 
     @override
     async def on_sample_attempt_start(self, data: SampleAttemptStart) -> None:
         run = self._run(data.run_id, data.eval_set_id)
-        self._put([run.sample_attempt_start(data.eval_id, data.sample_id, data.attempt, _now())])
+        self._emit([run.sample_attempt_start(data.eval_id, data.sample_id, data.attempt, _now())])
         # Inspect has already recorded the init span, sample_init and the sandbox's setup.
         self._follow(run, data.eval_id, data.sample_id)
 
@@ -169,7 +200,7 @@ class SignalHooks(Hooks):
             # this attempt's transcript. Keep that text so on_sample_end can put it back.
             self._retried_text.setdefault(data.sample_id, {}).update(transcript().attachments)
         run = self._run(data.run_id, data.eval_set_id)
-        self._put(
+        self._emit(
             [run.sample_attempt_end(data.eval_id, data.sample_id, data.attempt, data.will_retry, data.error, _now())]
         )
 
@@ -192,8 +223,8 @@ class SignalHooks(Hooks):
             # sample without its custom timelines. They are still on the transcript, and a
             # timeline is written as a list of event uuids, so it is small.
             sample = sample.model_copy(update={"timelines": list(transcript().timelines)})
-        self._put([run.sample_end(data.eval_id, sample)])
-        await self._flush()
+        self._emit([run.sample_end(data.eval_id, sample)])
+        await self._written()
 
     @override
     async def on_run_end(self, data: RunEnd) -> None:
@@ -203,6 +234,6 @@ class SignalHooks(Hooks):
             self._stop_following(sample_id)
         for kept in (self._samples, self._following, self._retried_text, self._log_images):
             kept.clear()
-        if self._out is not None:
-            out, self._out = self._out, None
-            await out.close()
+        if self._processor is not None:
+            processor, self._processor = self._processor, None
+            await processor.shutdown()

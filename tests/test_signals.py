@@ -24,10 +24,9 @@ from inspect_ai.model import get_model
 from inspect_ai.util import CheckpointConfig, TurnInterval
 
 import metr_signals.inspect._registry  # noqa: F401  registers the hook when the package isn't installed
-from metr_signals import Signal, read_signals
+from metr_signals import Signal, exporters, read_signals
 from metr_signals.inspect import check_log, log_from_signals, logs_from_signals, signals_from_log
 from metr_signals.inspect.compare import compare_meaning, compare_stored
-from metr_signals.inspect.hook import SignalHooks
 from metr_signals.inspect.produce import IMAGE_REMOVED, name_of
 from tests import tasks
 
@@ -73,20 +72,24 @@ def no_gaps(directory: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("bounded", "message_limit"),
+    ("bounded", "message_limit", "max_signal_bytes"),
     [
-        pytest.param(False, 14, id="plain"),
+        pytest.param(False, 14, None, id="plain"),
         # Hawk's runner setting, with one sample longer than the 100 events Inspect then keeps in memory.
-        pytest.param(True, 400, id="bounded-long-sample"),
+        pytest.param(True, 400, None, id="bounded-long-sample"),
+        # A destination limit small enough that most bodies have to go to storage.
+        pytest.param(False, 14, 1500, id="bodies-in-storage"),
     ],
 )
 def test_a_log_survives_signals_from_the_file_and_from_the_live_run(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bounded: bool, message_limit: int
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bounded: bool, message_limit: int, max_signal_bytes: int | None
 ) -> None:
     live = tmp_path / "signals"
     monkeypatch.setenv("METR_SIGNALS_TO", str(live))
     if bounded:
         monkeypatch.setenv("INSPECT_TRANSCRIPT_BOUNDED", "true")
+    if max_signal_bytes:
+        monkeypatch.setattr(exporters, "DIRECTORY_MAX_SIGNAL_BYTES", max_signal_bytes)
 
     logs = inspect_eval(
         tasks.kitchen_task(message_limit),
@@ -133,8 +136,23 @@ def test_a_log_survives_signals_from_the_file_and_from_the_live_run(
     ran = next(i for i, s in enumerate(sample) if i > started and name_of(s) == "sandbox")
     assert started < ran < finished
 
-    # The task's NaN score and infinite metadata are in the files as JSON.
-    assert any('"$numberDouble":"NaN"' in json.dumps(line, separators=(",", ":")) for line in strict_lines(live))
+    # The task's NaN score and infinite metadata are in the files as JSON, in a signal's line or in
+    # a body that was moved to storage.
+    bodies = [json.loads(path.read_bytes(), parse_constant=not_json) for path in live.glob("bodies/*.json")]
+    assert any(
+        '"$numberDouble":"NaN"' in json.dumps(each, separators=(",", ":")) for each in strict_lines(live) + bodies
+    )
+
+    lines = [line for path in live.glob("*.jsonl") for line in path.read_bytes().splitlines()]
+    if max_signal_bytes:
+        # No signal is over the limit. The ones that were are in the file without `data`, and
+        # everything above read them back with it.
+        assert max(len(line) for line in lines) <= max_signal_bytes
+        in_storage = [line for line in strict_lines(live) if "dataref" in line]
+        assert len(in_storage) > 50 and not any("data" in line for line in in_storage)
+        assert len(bodies) == len({line["datasha256"] for line in in_storage})
+    else:
+        assert not bodies and max(len(line) for line in lines) <= exporters.DIRECTORY_MAX_SIGNAL_BYTES
 
 
 def test_a_task_retried_by_eval_set(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -241,7 +259,7 @@ def test_a_sample_resumed_from_a_checkpoint(tmp_path: Path) -> None:
 
 
 def test_a_run_on_trio(tmp_path: Path) -> None:
-    """Inspect's other async backend. `Buffered` sends on a thread of its own, so the backend does not matter."""
+    """Inspect's other async backend."""
     live, log_dir = tmp_path / "signals", tmp_path / "logs"
     env = {**os.environ, "METR_SIGNALS_TO": str(live), "INSPECT_ASYNC_BACKEND": "trio"}
     subprocess.run([sys.executable, "-m", "tests.run_small", str(log_dir)], cwd=REPO, env=env, check=True, timeout=120)
@@ -255,27 +273,35 @@ def test_a_run_on_trio(tmp_path: Path) -> None:
     assert {(sample.metadata or {})["async_backend"] for sample in read_eval_log(str(final)).samples or []} == {"trio"}
 
 
-def test_a_destination_that_cannot_be_written_does_not_stop_the_run(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    not_a_directory = tmp_path / "a-file"
-    not_a_directory.write_text("")
-    monkeypatch.setenv("METR_SIGNALS_TO", str(not_a_directory / "signals"))
-    monkeypatch.setattr(SignalHooks, "flush_seconds", 0.2)
+def test_a_run_makes_no_model_call_while_its_signals_cannot_be_written(tmp_path: Path) -> None:
+    in_the_way = tmp_path / "in-the-way"
+    in_the_way.write_text("")  # a file where the signals directory's parent should be
+    live, log_dir, notes = in_the_way / "signals", tmp_path / "logs", tmp_path / "notes"
+    env = {**os.environ, "METR_SIGNALS_TO": str(live), "TEST_NOTES": str(notes)}
 
-    started = time.monotonic()
-    logs = inspect_eval(
-        tasks.small_task(),
-        model=get_model("mockllm/model", custom_outputs=tasks.scripted_small),
-        log_dir=str(tmp_path / "logs"),
-        log_format="eval",
-        display="none",
-    )
-    # The samples (together), the task and the run each wait `flush_seconds` for their signals,
-    # then carry on.
-    assert logs[0].status == "success" and len(logs[0].samples or []) == 2
-    assert 2 * 0.2 <= time.monotonic() - started < 30
-    assert "signals not written" in caplog.text and "Not a directory" in caplog.text
+    run = subprocess.Popen([sys.executable, "-m", "tests.run_small", str(log_dir)], cwd=REPO, env=env)
+    try:
+        deadline = time.monotonic() + 90
+        while not (notes / "solver-ran").exists():
+            assert run.poll() is None, "the run ended before it reached a model call"
+            assert time.monotonic() < deadline, "the run never reached a model call"
+            time.sleep(0.1)
+        # The first sample is at its first model call, with signals it could not write. It stays there.
+        time.sleep(3)
+        assert run.poll() is None and not (notes / "model-called").exists()
+
+        in_the_way.unlink()  # now the directory can be made
+        assert run.wait(timeout=90) == 0
+    finally:
+        if run.poll() is None:
+            run.kill()
+            run.wait()
+
+    # It went on by itself, and nothing emitted while it was stopped is missing.
+    assert (notes / "model-called").exists()
+    no_gaps(live)
+    assert [name_of(s) for s in read_signals(live)].count("sample_end") == 2
+    assert compare_meaning(max(log_dir.glob("*.eval")), rebuilt_from(live, tmp_path)) == {}
 
 
 def test_two_tasks_in_one_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -400,6 +426,6 @@ def test_signals_under_a_hawk_job_have_the_keys_the_bus_will_check(
     assert compare_meaning(Path(logs[0].location), rebuilt_from(live, tmp_path)) == {}
 
 
-def test_the_signal_type_and_the_writers_do_not_import_inspect() -> None:
+def test_the_signal_type_exporters_and_processors_do_not_import_inspect() -> None:
     code = "import sys, metr_signals; sys.exit('inspect_ai' in sys.modules)"
     assert subprocess.run([sys.executable, "-c", code], cwd=REPO, check=False).returncode == 0

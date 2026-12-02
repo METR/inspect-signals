@@ -10,7 +10,7 @@ metr-signals to-log <directory> <out-directory>  rebuild a log for each task the
 from __future__ import annotations
 
 import argparse
-import asyncio
+import itertools
 import json
 import sys
 import tempfile
@@ -19,40 +19,39 @@ from pathlib import Path
 
 from inspect_ai.log import read_eval_log, write_eval_log
 
+from metr_signals.exporters import open_exporter, read_signals
 from metr_signals.inspect.check import check_log
 from metr_signals.inspect.compare import compare_meaning
 from metr_signals.inspect.convert import logs_from_signals, signals_from_log
 from metr_signals.inspect.produce import name_of
 from metr_signals.signal import Signal
-from metr_signals.writers import DirectoryWriter, read_signals
 
 
-async def _write(log: str, directory: str, job: str | None) -> int:
-    writer = DirectoryWriter(directory)
+def _write(log: str, directory: str, job: str | None) -> int:
+    exporter = open_exporter(directory)
     count = 0
-    batch: list[Signal] = []
-    for signal in signals_from_log(log, job):
-        batch.append(signal)
-        if len(batch) == 500:
-            await writer.write(batch)
-            count, batch = count + len(batch), []
-    await writer.write(batch)
-    await writer.close()
-    return count + len(batch)
+    for batch in itertools.batched(signals_from_log(log, job), 500):
+        failures = exporter.export(batch)
+        if failures:
+            raise SystemExit(f"{len(failures)} signal(s) not written: {failures[0].reason}")
+        count += len(batch)
+    exporter.shutdown()
+    return count
 
 
 def _line(signal: Signal) -> str:
     data = signal.data or {}
     about = data.get("function") or data.get("model") or data.get("name") or ""
-    progress = "in progress" if data.get("pending") else ""
+    note = "in progress" if data.get("pending") else "body in storage" if signal.dataref else ""
     stream = signal.source.rsplit("/", 2)[-2] + "/" + signal.source.rsplit("/", 1)[-1][:8]
-    return f"{stream:<16} {signal.sequence[-4:]}  {name_of(signal):<22} {str(about)[:28]:<28} {progress}".rstrip()
+    return f"{stream:<16} {signal.sequence[-4:]}  {name_of(signal):<22} {str(about)[:28]:<28} {note}".rstrip()
 
 
 def _show(directory: str, follow: bool) -> None:
     shown = 0
     while True:
-        signals = read_signals(directory) if Path(directory).exists() else []
+        # The lines alone: a body that was moved to storage is not fetched to print a line about it.
+        signals = read_signals(directory, payloads=False) if Path(directory).exists() else []
         for signal in signals[shown:]:
             print(_line(signal), flush=True)
         shown = len(signals)
@@ -117,7 +116,7 @@ def main() -> None:
             print(json.dumps(report))
         sys.exit(0 if clean else 1)
     if args.command == "from-log":
-        print(asyncio.run(_write(args.log, args.directory, args.job)), "signals")
+        print(_write(args.log, args.directory, args.job), "signals")
     if args.command == "to-log":
         Path(args.out).mkdir(parents=True, exist_ok=True)
         for log in logs_from_signals(read_signals(args.directory)):

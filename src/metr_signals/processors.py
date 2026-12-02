@@ -1,0 +1,127 @@
+"""What a publisher hands signals to. Nothing here imports Inspect.
+
+    Processor   emit(signal) is called where the publisher cannot wait
+                force_flush() returns once every signal emitted before the call is written
+                shutdown()
+
+The interface is OpenTelemetry's, with one difference in what stands behind it: a processor here
+loses nothing it can still send. A signal whose export failed with a retriable failure is kept
+and exported again until it is written. OpenTelemetry's processors drop it, which for telemetry
+is right and for monitoring is a gap.
+
+This module ships `SimpleProcessor`, which exports inside `emit`. A network destination needs a
+queue and a thread between `emit` and `export` (OpenTelemetry's batch processor); that one
+comes with the bus.
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+from typing import Protocol
+
+import anyio
+
+from metr_signals.exporters import Exporter, open_exporter
+from metr_signals.signal import Signal
+
+logger = logging.getLogger(__name__)
+
+
+class Processor(Protocol):
+    def emit(self, signal: Signal) -> None:
+        """Take a signal. Called where the publisher cannot wait, so it never waits on a slow destination."""
+        ...
+
+    async def force_flush(self, timeout: float | None = None) -> bool:
+        """Wait until every signal emitted before this call is written (or was refused).
+
+        Returns False if that has not happened within `timeout` seconds. With no timeout it
+        waits for as long as it takes.
+        """
+        ...
+
+    async def shutdown(self) -> None: ...
+
+
+class SimpleProcessor:
+    """Exports inside `emit`: for a destination as quick as a local file.
+
+    When an export fails with a retriable failure, the signal stays here, ahead of every signal
+    emitted after it, and the lot is exported again `retry_after` seconds later, by the next
+    `emit` or by a `force_flush` that is waiting. A signal the destination refuses is dropped.
+    While signals are unwritten a warning says so every `log_every` seconds, with how many, for
+    how long and the destination's last error; refusals are reported at the same rate.
+    """
+
+    def __init__(self, exporter: Exporter, retry_after: float = 1.0, log_every: float = 60.0) -> None:
+        self.exporter = exporter
+        self.retry_after = retry_after
+        self.log_every = log_every
+        self._unwritten: list[Signal] = []  # in the order emitted
+        self._failed_at = 0.0  # when an export last failed
+        self._failing_since: float | None = None
+        self._warned_at: float | None = None
+        self._refused = 0  # since the last time refusals were logged
+        self._refusals_said_at: float | None = None
+
+    def emit(self, signal: Signal) -> None:
+        self._unwritten.append(signal)
+        if len(self._unwritten) == 1 or time.monotonic() - self._failed_at >= self.retry_after:
+            self._export()
+
+    async def force_flush(self, timeout: float | None = None) -> bool:
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while self._unwritten:
+            now = time.monotonic()
+            again_at = self._failed_at + self.retry_after
+            if now >= again_at:
+                self._export()
+            elif deadline is not None and now >= deadline:
+                return False
+            else:
+                await anyio.sleep(min(again_at, deadline or again_at) - now)
+        return True
+
+    async def shutdown(self) -> None:
+        await self.force_flush()
+        self.exporter.shutdown()
+
+    def _export(self) -> None:
+        failures = self.exporter.export(self._unwritten)
+        again = {failure.signal.id: failure.reason for failure in failures if failure.retriable}
+        refused = [failure for failure in failures if not failure.retriable]
+        self._unwritten = [signal for signal in self._unwritten if signal.id in again]
+        now = time.monotonic()
+        say: list[tuple[int, str]] = []
+
+        if again:
+            self._failed_at = now
+            if self._failing_since is None:
+                self._failing_since, self._warned_at = now, None
+            if self._warned_at is None or now - self._warned_at >= self.log_every:
+                self._warned_at = now
+                waited, reason = now - self._failing_since, next(iter(again.values()))
+                say.append((logging.WARNING, f"{len(again)} signal(s) not written for {waited:.0f} seconds: {reason}"))
+        elif self._failing_since is not None:
+            waited, self._failing_since = now - self._failing_since, None
+            say.append((logging.WARNING, f"signals are being written again, after {waited:.0f} seconds"))
+
+        self._refused += len(refused)
+        if refused and (self._refusals_said_at is None or now - self._refusals_said_at >= self.log_every):
+            count, self._refused, self._refusals_said_at = self._refused, 0, now
+            last = refused[-1]
+            where = f"{last.signal.type} {last.signal.sequence} of {last.signal.source}"
+            say.append((logging.ERROR, f"{count} signal(s) refused and dropped, the last {where}: {last.reason}"))
+
+        # Said last, and no more than once in `log_every` seconds of each kind. Under Inspect a
+        # warning is itself recorded as an event of the sample, which comes back to `emit`
+        # before the logging call returns: by then everything above has to be settled, and a
+        # destination that refuses every signal must not make each refusal log another.
+        for level, message in say:
+            logger.log(level, message)
+
+
+def open_processor(address: str) -> Processor:
+    """The processor for an address. A local directory is quick enough to export inside `emit`."""
+    return SimpleProcessor(open_exporter(address))

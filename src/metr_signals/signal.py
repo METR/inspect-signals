@@ -8,6 +8,7 @@ a CloudEvent"); this module is that spec as a type.
 from __future__ import annotations
 
 import datetime
+import hashlib
 import json
 import math
 import re
@@ -46,16 +47,34 @@ class Signal(pydantic.BaseModel):
         The line is always text UTF-8 can hold. Half of a surrogate pair on its own (a tool can
         return one) cannot be UTF-8, so a signal holding one is written with `\\u` escapes.
         """
-        body = self.model_dump(exclude_none=True)
-        line = json.dumps(body, allow_nan=False, separators=(",", ":"), ensure_ascii=False)
-        if _SURROGATE.search(line):
-            line = json.dumps(body, allow_nan=False, separators=(",", ":"), ensure_ascii=True)
-        return line
+        return _strict_json(self.model_dump(exclude_none=True))
 
     @classmethod
     def from_json(cls, line: str | bytes) -> Signal:
         # Python's parser, not pydantic's, which refuses the escape of half a surrogate pair.
         return cls.model_validate(json.loads(line))
+
+    def body_bytes(self) -> bytes:
+        """`data` alone as JSON: what goes to storage when the signal is too big for its destination."""
+        return _strict_json(self.data).encode()
+
+    def without_body(self, dataref: str) -> Signal:
+        """The signal as it travels when its body is in storage at `dataref`."""
+        digest = hashlib.sha256(self.body_bytes()).hexdigest()
+        return self.model_copy(update={"data": None, "dataref": dataref, "datasha256": digest})
+
+    def with_body(self, body: bytes) -> Signal:
+        """The signal with the body fetched from `dataref` put back, once it is seen to be the body that was stored."""
+        if hashlib.sha256(body).hexdigest() != self.datasha256:
+            raise ValueError(f"the body at {self.dataref} is not the one signal {self.id} was sent with")
+        return self.model_copy(update={"data": json.loads(body)})
+
+
+def _strict_json(value: Any) -> str:
+    text = json.dumps(value, allow_nan=False, separators=(",", ":"), ensure_ascii=False)
+    if _SURROGATE.search(text):
+        text = json.dumps(value, allow_nan=False, separators=(",", ":"), ensure_ascii=True)
+    return text
 
 
 def encode_body(value: Any) -> Any:

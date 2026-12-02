@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import os
+from pathlib import Path
 from typing import Any
 
 import anyio
@@ -173,6 +174,7 @@ def slow_double():
 
 
 def scripted_small(input: list[Any], tools: list[Any], tool_choice: Any, config: Any) -> ModelOutput:
+    note("model-called")
     results = [m.text for m in input if m.role == "tool"]
     if len(results) >= 2:
         return ModelOutput.from_content(
@@ -190,10 +192,19 @@ def scripted_small(input: list[Any], tools: list[Any], tool_choice: Any, config:
     return ModelOutput(model="mockllm/model", choices=[ChatCompletionChoice(message=message, stop_reason="tool_calls")])
 
 
+def note(name: str) -> None:
+    """Leave a mark that a test in another process can look for, if it asked for them with TEST_NOTES."""
+    folder = os.environ.get("TEST_NOTES")
+    if folder:
+        Path(folder).mkdir(parents=True, exist_ok=True)
+        Path(folder, name).touch()
+
+
 @solver
 def note_async_backend():
     async def solve(state: TaskState, generate: Any) -> TaskState:
         state.metadata["async_backend"] = sniffio.current_async_library()
+        note("solver-ran")
         return state
 
     return solve
