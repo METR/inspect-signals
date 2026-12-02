@@ -7,6 +7,7 @@ INSPECT_REQUIRED_HOOKS="metr_signals/signals".
 
 from inspect_ai.hooks import hooks
 
+import metr_signals.hook_io  # noqa: F401  scratch: registers `metr_signals/writers` (on when METR_SIGNALS_TO is set)
 from metr_signals.hook import SignalHooks
 
 hooks(name="signals", description="Writes Inspect events as signals (on when METR_SIGNALS_FILE is set).")(SignalHooks)
