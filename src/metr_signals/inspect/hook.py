@@ -14,6 +14,7 @@ hook waits for them to be written when a sample ends, when a task ends and when 
 from __future__ import annotations
 
 import datetime
+import logging
 import os
 from collections.abc import Callable, Mapping
 from typing import Any, override
@@ -25,6 +26,8 @@ from inspect_ai.log import Transcript, read_eval_log_async, transcript
 from metr_signals.inspect.produce import InspectSignals, SampleEvents, local_publisher, runner_publisher
 from metr_signals.signal import Signal
 from metr_signals.writers import Buffered, open_writer
+
+logger = logging.getLogger(__name__)
 
 TO_ENV = "METR_SIGNALS_TO"
 JOB_ENV = "METR_SIGNALS_JOB"
@@ -97,6 +100,7 @@ class SignalHooks(Hooks):
         self._following[sample_id] = current
         # One per sample, not per attempt: a message keeps its index across attempts.
         events = self._samples.setdefault(sample_id, SampleEvents(run, sample_id, self._log_images.get(eval_id, True)))
+        events.new_attempt()
 
         def recorded(event: Event) -> None:
             if isinstance(event, ModelEvent) and event.call is not None:
@@ -132,13 +136,22 @@ class SignalHooks(Hooks):
     async def on_task_end(self, data: TaskEnd) -> None:
         self._log_images.pop(data.eval_id, None)
         log = data.log
-        if log.location:
-            # The log Inspect hands over loads its reductions the first time they are looked at,
-            # by reading the whole file, every sample, on this event loop without awaiting. The
-            # file's header has them and is a small read.
-            log = await read_eval_log_async(log.location, header_only=True)
-        self._put([self._run(data.run_id, data.eval_set_id).task_end(log)])
-        await self._flush()
+        reductions = log.reductions
+        if getattr(reductions, "_lazy_data", None) is not None:
+            # After `eval()` this list is one Inspect has not loaded (its LazyList, which keeps
+            # `_lazy_data` until it has). Looking inside it reads the whole log file, every
+            # sample, on this event loop without awaiting. The file's header holds the same list
+            # and is a small read.
+            try:
+                reductions = (await read_eval_log_async(log.location, header_only=True)).reductions
+            except OSError as error:
+                logger.warning("task_end is published without the log's reductions: %s", error)
+                reductions = None
+        try:
+            run = self._run(data.run_id, data.eval_set_id)
+            self._put([run.task_end(log.model_copy(update={"reductions": reductions}))])
+        finally:
+            await self._flush()
 
     @override
     async def on_sample_attempt_start(self, data: SampleAttemptStart) -> None:
@@ -179,7 +192,7 @@ class SignalHooks(Hooks):
             # sample without its custom timelines. They are still on the transcript, and a
             # timeline is written as a list of event uuids, so it is small.
             sample = sample.model_copy(update={"timelines": list(transcript().timelines)})
-        self._put([run.sample_end(data.eval_id, sample, self._log_images.get(data.eval_id, True))])
+        self._put([run.sample_end(data.eval_id, sample)])
         await self._flush()
 
     @override

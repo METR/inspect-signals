@@ -21,6 +21,7 @@ from inspect_ai import eval as inspect_eval
 from inspect_ai import eval_set
 from inspect_ai.log import read_eval_log, write_eval_log
 from inspect_ai.model import get_model
+from inspect_ai.util import CheckpointConfig, TurnInterval
 
 import metr_signals.inspect._registry  # noqa: F401  registers the hook when the package isn't installed
 from metr_signals import Signal, read_signals
@@ -59,10 +60,16 @@ def rebuilt_from(directory: Path, tmp_path: Path) -> Path:
     return out
 
 
-def no_gaps(signals: list[Signal]) -> None:
-    for source in {s.source for s in signals}:
-        numbers = [int(s.sequence) for s in signals if s.source == source]
-        assert numbers == list(range(1, len(numbers) + 1)), source
+def no_gaps(directory: Path) -> None:
+    """Every stream counts 1, 2, 3 with nothing missing and nothing twice.
+
+    From the files' own lines: the reader passes over a signal that is in a file twice.
+    """
+    numbers: dict[str, list[int]] = {}
+    for line in strict_lines(directory):
+        numbers.setdefault(str(line["source"]), []).append(int(str(line["sequence"])))
+    for source, seen in numbers.items():
+        assert seen == list(range(1, len(seen) + 1)), source
 
 
 @pytest.mark.parametrize(
@@ -111,7 +118,7 @@ def test_a_log_survives_signals_from_the_file_and_from_the_live_run(
 
     # From the live run: the hook's signals alone rebuild the log, events in the same order.
     signals = read_signals(live)
-    no_gaps(signals)
+    no_gaps(live)
     assert {s.source.split("/")[1] for s in signals} == {"inspect"}
     assert len(list(live.glob("*.jsonl"))) == 1, "one writer, so one file, for the whole run"
     assert {s.dataclassification for s in signals} == {"internal"} and not any(s.job for s in signals)
@@ -151,7 +158,7 @@ def test_a_task_retried_by_eval_set(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     assert success and len(logs) == 1
 
     signals = read_signals(live)
-    no_gaps(signals)
+    no_gaps(live)
     assert [name_of(s) for s in signals].count("task_end") == 2
     assert compare_meaning(Path(logs[0].location), rebuilt_from(live, tmp_path)) == {}
 
@@ -205,6 +212,11 @@ def test_a_run_killed_in_the_middle_of_a_sample_and_started_again(tmp_path: Path
     assert compare_meaning(final, rebuilt_from(tmp_path / "signals", tmp_path)) == {}
     assert [name_of(s) for s in signals].count("sample_end") == 2
 
+    # The log the killed run left behind has no completion time. Its signals still all have a time.
+    unfinished = min((tmp_path / "logs").glob("*.eval"))
+    assert read_eval_log(str(unfinished), header_only=True).status == "started"
+    assert all(s.time for s in signals_from_log(unfinished))
+
 
 def test_a_sample_resumed_from_a_checkpoint(tmp_path: Path) -> None:
     def q2_is_in_its_third_turn(seen: list[Signal]) -> bool:
@@ -235,7 +247,7 @@ def test_a_run_on_trio(tmp_path: Path) -> None:
     subprocess.run([sys.executable, "-m", "tests.run_small", str(log_dir)], cwd=REPO, env=env, check=True, timeout=120)
 
     signals = read_signals(live)
-    no_gaps(signals)
+    no_gaps(live)
     assert [name_of(s) for s in signals].count("sample_end") == 2
     final = max(log_dir.glob("*.eval"))
     assert compare_meaning(final, rebuilt_from(live, tmp_path)) == {}
@@ -278,13 +290,51 @@ def test_two_tasks_in_one_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
         max_tasks=2,
     )
     signals = read_signals(live)
-    no_gaps(signals)
+    no_gaps(live)
     rebuilt = {log.eval.task: log for log in logs_from_signals(signals)}
     assert rebuilt.keys() == {"one", "two"}
     for log in logs:
         mine = tmp_path / f"{log.eval.task}.eval"
         write_eval_log(rebuilt[log.eval.task], str(mine))
         assert compare_meaning(Path(log.location), mine) == {}
+
+    # The same through the command line.
+    def metr_signals(*arguments: str) -> int:
+        command = [sys.executable, "-m", "metr_signals.inspect.cli", *arguments]
+        return subprocess.run(command, cwd=REPO, check=False, capture_output=True, timeout=120).returncode
+
+    assert metr_signals("compare", logs[0].location, str(live)) == 0
+    assert metr_signals("check", logs[0].location, logs[1].location) == 0
+    assert metr_signals("to-log", str(live), str(tmp_path / "rebuilt")) == 0
+    assert len(list((tmp_path / "rebuilt").glob("*.eval"))) == 2
+    # A directory with none of the log's task in it is a difference, not a pass.
+    assert metr_signals("compare", logs[0].location, str(tmp_path / "logs")) == 1
+
+
+def test_a_sample_retried_from_a_checkpoint_in_the_same_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    live = tmp_path / "signals"
+    monkeypatch.setenv("METR_SIGNALS_TO", str(live))
+    tasks.FAIL_Q2_ONCE_AT_TURN.append(3)
+
+    # q2 fails in its third turn. Inspect retries it under the same sample uuid, from the
+    # checkpoint after its second turn, so the retry starts with events the first attempt recorded.
+    success, logs = eval_set(
+        tasks.agent_task(),
+        model=get_model("mockllm/model", custom_outputs=tasks.scripted_agent),
+        log_dir=str(tmp_path / "logs"),
+        log_format="eval",
+        display="none",
+        retry_attempts=0,
+        retry_on_error=1,
+        max_samples=1,
+        log_model_api=True,
+        checkpoint=CheckpointConfig(trigger=TurnInterval(every=1), retention="retain"),
+    )
+    assert success
+    retries = [(s.data or {})["will_retry"] for s in read_signals(live) if name_of(s) == "sample_attempt_end"]
+    assert retries.count(True) == 1
+    # Each attempt is published whole, so the last one alone holds the sample's events.
+    assert compare_meaning(Path(logs[0].location), rebuilt_from(live, tmp_path)) == {}
 
 
 @pytest.mark.parametrize("log_images", [True, False])
@@ -303,7 +353,7 @@ def test_samples_that_go_the_ways_a_real_run_can(
         log_images=log_images,
     )
     signals = read_signals(live)
-    no_gaps(signals)
+    no_gaps(live)
     ends = {(s.data or {})["sample"]["id"]: s for s in signals if name_of(s) == "sample_end"}
     assert ends.keys() == {"plain", "setup-fails", "image", "torn-text"}
     assert compare_meaning(Path(logs[0].location), rebuilt_from(live, tmp_path)) == {}

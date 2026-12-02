@@ -172,14 +172,22 @@ def test_a_disk_that_fills_in_the_middle_of_a_batch(tmp_path: Path) -> None:
     assert len(lines) > 11
 
 
-def test_reading_a_file_whose_last_line_was_cut_inside_a_character(tmp_path: Path) -> None:
-    async def main() -> None:
-        writer = DirectoryWriter(tmp_path)
-        await writer.write(numbered(1))
+def test_reading_a_file_with_a_line_cut_inside_a_character(tmp_path: Path) -> None:
+    async def write(writer: DirectoryWriter, signals: list[Signal]) -> None:
+        await writer.write(signals)
         await writer.close()
 
-    asyncio.run(main())
+    asyncio.run(write(DirectoryWriter(tmp_path), numbered(1)))
     (path,) = tmp_path.glob("*.jsonl")
+    whole = path.read_bytes()
     cut = '{"specversion":"1.0","data":{"text":"é'.encode()[:-1]
-    path.write_bytes(path.read_bytes() + cut)
+
+    # Cut and left, as by a process that was killed.
+    path.write_bytes(whole + cut)
     assert n_of(read_signals(tmp_path)) == [0]
+
+    # Cut, then ended and followed by the next batch, as by a writer whose disk filled.
+    asyncio.run(write(DirectoryWriter(tmp_path / "next"), numbered(1, start=1)))
+    (after,) = (tmp_path / "next").glob("*.jsonl")
+    path.write_bytes(whole + cut + b"\n" + after.read_bytes())
+    assert n_of(read_signals(tmp_path)) == [0, 1]

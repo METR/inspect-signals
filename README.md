@@ -11,7 +11,7 @@ A signal is a CloudEvents 1.0 event. Its keys are defined in METR's [event spec]
 ```
 uv sync
 just demo    # a scripted eval with the hook on; prints each signal as it is written
-just test    # nine end-to-end tests, about a minute
+just test    # 19 tests, about a minute
 ```
 
 `just demo` prints one line per signal while the eval runs: the stream, the signal's number in it, its type, and what it is about. Each sample's `slow_double` tool call takes three seconds, and its first signal is on screen for all of them:
@@ -60,7 +60,7 @@ A model call is three signals because Inspect reports a finished call twice: onc
 | `METR_SIGNALS_JOB` | The Hawk job the run belongs to. With it every `source` starts `/runner/<job>/`, and signals carry `job` and `dataclassification: restricted`. Without it `source` starts `/inspect/` and signals are `internal`. |
 | `INSPECT_REQUIRED_HOOKS=metr_signals/signals` | Inspect's own setting: the eval fails at startup if the hook is missing. |
 
-A directory holds JSON Lines files, one file per run, one signal per line.
+A directory holds JSON Lines files, one file per run, one signal per line. When the eval's `log_images` is off, Inspect keeps images out of its log and the hook keeps them out of signals the same way.
 
 ## How Inspect fills the spec's keys
 
@@ -87,20 +87,20 @@ A directory holds JSON Lines files, one file per run, one signal per line.
 
 ```
 metr-signals show [--follow] <directory>         one line per signal, in the order written
-metr-signals compare <log.eval> <directory>      rebuild the log from the signals and list what differs
+metr-signals compare <log.eval> <directory>      rebuild the log's task from the signals and list what differs
 metr-signals check <log.eval> [<log.eval> ...]   each sample to signals and back; counts and field paths only
 metr-signals from-log <log.eval> <directory>     write a log's signals to a directory
-metr-signals to-log <directory> <out.eval>       rebuild a log from a directory of signals
+metr-signals to-log <directory> <out-directory>  rebuild a log for each task the signals are about
 ```
 
 From Python:
 
 ```python
 from metr_signals import read_signals
-from metr_signals.inspect import check_log, log_from_signals, signals_from_log
+from metr_signals.inspect import check_log, log_from_signals, logs_from_signals, signals_from_log
 
 signals = signals_from_log("run.eval")
-log = log_from_signals(read_signals("signals/"))
+log = log_from_signals(read_signals("signals/"))  # one task; logs_from_signals for a run of several
 report = check_log("run.eval")
 ```
 
@@ -127,6 +127,14 @@ class Limited(Protocol):
 
 `DirectoryWriter` is the one destination here. `Buffered(inner)` is what the hook writes to: Inspect calls a transcript subscriber where it cannot wait, so `Buffered.put` returns at once and a thread of its own hands the signals to `inner`, sending again what `inner` could not take. The hook waits on `flush` at the end of each sample, each task and the run, for at most 30 seconds, and a write that fails never stops the run.
 
+What happens when things go wrong:
+
+- **The destination is down.** `Buffered` keeps the signals and tries again every second. Each `flush` gives up after its timeout and says which signals are not written.
+- **The destination refuses a signal.** It is dropped and the next `flush` reports it. The rest go through.
+- **A writer raises anything but `SignalsNotWritten`.** The sending thread stops, and from then on `put` and `flush` raise at once, so the stream ends where it can be seen.
+- **The disk fills in the middle of a write.** The file is left with half a line. The whole batch is written again once there is room, and the reader passes over the half line and the signals that are there twice.
+- **The process is killed.** A last line with no end is passed over by the reader.
+
 ## The Inspect it runs on
 
 `pyproject.toml` points at `../inspect_ai-wt-signals-api`: the Inspect commit Hawk's runner uses ([`89dafbcb6`](https://github.com/METR/inspect_ai/commit/89dafbcb6af4a192307f13c8dca53cf1dbc5b1b0)) plus one local commit, which is [`inspect-fork.patch`](inspect-fork.patch) here (77 lines added and 2 removed, 45 of them a test). It makes two things public:
@@ -138,7 +146,7 @@ Nothing has been pushed to METR's fork of Inspect.
 
 ## What the tests show
 
-Each test runs a scripted eval (no provider is called, nothing is mocked) with the hook on, rebuilds a log from the signals the hook wrote, and compares it with the log Inspect wrote, events in order.
+Each test in `tests/test_signals.py` runs a scripted eval (no provider is called, nothing is mocked) with the hook on, rebuilds a log from the signals the hook wrote, and compares it with the log Inspect wrote, events in order. After each one a fixture checks that the hook never made Inspect read a log inside its event loop: the log Inspect hands a hook at the end of a task reads its whole file, every sample, without awaiting, the first time its reductions are looked at.
 
 | Test | What it covers |
 |---|---|
@@ -147,16 +155,21 @@ Each test runs a scripted eval (no provider is called, nothing is mocked) with t
 | A run killed and started again | `SIGKILL` while a tool call is in progress; the tool call's first signal is already in the file. |
 | A sample resumed from a checkpoint | `SIGKILL` in an agent's third turn. Inspect resumes the sample under a new uuid, so it is a new stream; the events restored from the checkpoint are in it under the ids they had in the killed run. |
 | A run on trio | Inspect's other async backend. |
-| A destination that cannot be written | The run succeeds. |
+| Two tasks in one run | Each task's log is rebuilt from the one directory. |
+| Samples that go the ways a real run can, with `log_images` on and off | A sandbox whose setup script fails, so Inspect calls no attempt hook for the sample; an image in the input; a tool result that is half a surrogate pair, which UTF-8 cannot hold. |
+| A destination that cannot be written | The run succeeds, and the failure is logged. |
 | Signals under a Hawk job | `job`, `dataclassification`, and the `source` and `type` prefixes the bus will hold a runner to; `source` within EventBridge's 128 characters. |
 | Imports | `import metr_signals` does not import Inspect. |
 
+`tests/test_writers.py` puts `Buffered` and the directory through each line of "What happens when things go wrong" above. Its destinations are scripted, except the full disk, which is a real file-size limit.
+
 Also run on 2026-12-02, outside the test suite:
 
-- `metr-signals check`'s round trip over 12,230 recent production samples (1,280 log files from 228 eval sets, 4.7 million signals): none differed.
+- `metr-signals check`'s round trip over 10,338 recent production samples (1,333 log files from 245 eval sets, 8.2 million signals, the largest 46 MB): none differed.
 - Three live runs against real providers with the hook on: a lead agent with a hand-off sub-agent, a sub-agent as a tool and parallel tool calls, on Claude Haiku 4.5 and on GPT-5 mini, and Claude Code through the sandbox bridge with Hawk's bounded-transcript setting. Each rebuilt log was the same as Inspect's, and every tool call and model call had a first signal written while it was in progress.
 
 ## Not done
 
 - No run on Hawk with this code. The runner needs an Inspect build with the two changes.
 - `Buffered` has no limit on what it holds while a destination is down.
+- A log written before Inspect 0.3.113 (July 2025) has events without ids, and one from before 0.3.70 (February 2025) has samples without them. Both are refused with that reason, and `metr-signals check` fails them.

@@ -259,6 +259,8 @@ def odd_task() -> Task:
 
 
 Q2_TURNS = 4
+# A test puts a turn number here to make q2's tool call fail at that turn, once.
+FAIL_Q2_ONCE_AT_TURN: list[int] = []
 
 
 @tool
@@ -278,6 +280,9 @@ def counted_add():
             if q2_calls == int(os.environ.get("TEST_HANG_AT_TURN", "0")):
                 # Sample q2 only, so a test can kill the run at a turn of its choosing.
                 await anyio.sleep(600)
+            if FAIL_Q2_ONCE_AT_TURN == [q2_calls]:
+                FAIL_Q2_ONCE_AT_TURN.clear()
+                raise RuntimeError("scripted failure, once")
         return x + y
 
     return execute

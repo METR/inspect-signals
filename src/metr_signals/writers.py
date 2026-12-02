@@ -141,8 +141,10 @@ class DirectoryReader:
         self.directory = Path(directory)
 
     def signals(self) -> Iterator[Signal]:
-        latest: dict[str, str] = {}  # source -> the last sequence read from it
         for path in sorted(self.directory.glob("*.jsonl")):
+            # Within one file only: a second file is another writer's, and what it says about a
+            # source the first also wrote is its own (a log converted again after it changed).
+            latest: dict[str, str] = {}  # source -> the last sequence read from it
             with path.open("rb") as file:
                 for line in file:
                     # A writer that was killed mid-line leaves a last line with no end, and one

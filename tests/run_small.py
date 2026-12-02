@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import sys
 
+import inspect_ai._util._async as inspect_async
 from inspect_ai import eval_set
 from inspect_ai.model import get_model
 from inspect_ai.util import CheckpointConfig, TurnInterval
@@ -33,6 +34,9 @@ def main() -> None:
         log_model_api=checkpoints,
         checkpoint=CheckpointConfig(trigger=TurnInterval(every=1), retention="retain") if checkpoints else None,
     )
+    if inspect_async._initialised_nest_asyncio:
+        # The hook made Inspect read a log inside its event loop (see the fixture in test_signals.py).
+        sys.exit("Inspect re-entered its event loop")
     sys.exit(0 if success else 1)
 
 

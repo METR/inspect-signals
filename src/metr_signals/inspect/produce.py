@@ -67,7 +67,13 @@ def jsonable_python(value: Any) -> Any:
 
 
 def without_images(value: Any) -> Any:
-    """`value` with each base64 data URI replaced as Inspect replaces it in a log when `log_images` is off."""
+    """`value` with every base64 data URI replaced by what Inspect puts in a log when `log_images` is off.
+
+    Inspect replaces the ones that are images or other media, and leaves one that is plain text:
+    a tool's text result, a score's answer or metadata, a sample's metadata. This replaces them
+    all, so where a run puts a data URI in plain text, an event or message signal holds the
+    placeholder and Inspect's log holds the data URI.
+    """
     if isinstance(value, str):
         return IMAGE_REMOVED if _DATA_URI.match(value) else value
     if isinstance(value, list):
@@ -148,7 +154,7 @@ class InspectSignals:
         data = self._with_ids(eval_id, sample_id=sample_uuid, attempt=attempt, will_retry=will_retry, error=error)
         return self.signal("sample_attempt_end", sample_subject(sample_uuid), time, data)
 
-    def sample_end(self, eval_id: str, sample: EvalSample, log_images: bool = True) -> Signal:
+    def sample_end(self, eval_id: str, sample: EvalSample) -> Signal:
         if sample.uuid is None:
             raise ValueError(f"sample {sample.id} epoch {sample.epoch} has no uuid: written before Inspect 0.3.70")
         # A retried sample keeps some events of its failed attempts under error_retries, and their
@@ -157,8 +163,6 @@ class InspectSignals:
             sample.model_copy(update={"events": [], "events_data": None}), "full"
         ).model_copy(update={"attachments": {}})
         data = self._with_ids(eval_id, sample_id=sample.uuid, sample=without_events)
-        if not log_images:
-            data = without_images(data)
         time = sample.completed_at or (sample.events[-1].timestamp if sample.events else sample.started_at)
         if time is None:
             raise ValueError(f"sample {sample.uuid} has no completion time, start time or events")
@@ -174,6 +178,10 @@ class SampleEvents:
     event's first report and its completion. A report in between (a model call gains its request
     while still in progress) is held, and `unfinished` writes the last one held for an event that
     never completed.
+
+    Each attempt at the sample is published whole: call `new_attempt` when one begins. A retry
+    that resumes from a checkpoint starts with events the last attempt already recorded, under
+    the same ids, and a reader takes a sample's events from its last attempt alone.
     """
 
     def __init__(self, signals: InspectSignals, sample_uuid: str, log_images: bool = True) -> None:
@@ -184,6 +192,9 @@ class SampleEvents:
         self._calls = CallPoolIndex()
         self._sent: dict[str, bytes] = {}  # Inspect event uuid -> digest of the body last written
         self._held: dict[str, dict[str, Any]] = {}  # event uuid -> an in-progress body not written
+
+    def new_attempt(self) -> None:
+        self._sent, self._held = {}, {}
 
     def _body(self, value: Any) -> Any:
         body = jsonable_python(value)
