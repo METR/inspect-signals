@@ -95,9 +95,17 @@ class WriterHooks(SignalHooks):
             self._writer = self._open()
         started = time.monotonic()
         try:
-            await self._writer.write(out)
+            if os.environ.get("METR_SIGNALS_SHIELD") == "1":
+                # The write goes on even if Inspect cancels the hook call that started it.
+                await asyncio.shield(self._writer.write(out))
+            else:
+                await self._writer.write(out)
             self.stats["signals_accepted"] += len(out)
             self.stats["bytes_accepted"] += sum(size_of(s) for s in out)
+        except asyncio.CancelledError:
+            self.stats["hook_calls_cancelled_mid_write"] += 1
+            self.stats["signals_in_cancelled_calls"] += len(out)
+            raise
         except SignalsNotWritten as error:
             lost = len(error.unwritten) + len(error.rejected)
             self.stats["signals_refused"] += lost
