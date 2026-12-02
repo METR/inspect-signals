@@ -12,6 +12,7 @@ import signal as os_signal
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -24,6 +25,7 @@ import metr_signals.inspect._registry  # noqa: F401  registers the hook when the
 from metr_signals import Signal, read_signals
 from metr_signals.inspect import check_log, log_from_signals, signals_from_log
 from metr_signals.inspect.compare import compare_meaning, compare_stored
+from metr_signals.inspect.hook import SignalHooks
 from metr_signals.inspect.produce import name_of
 from tests import tasks
 
@@ -100,6 +102,7 @@ def test_a_log_survives_signals_from_the_file_and_from_the_live_run(
     signals = read_signals(live)
     no_gaps(signals)
     assert {s.source.split("/")[1] for s in signals} == {"inspect"}
+    assert len(list(live.glob("*.jsonl"))) == 1, "one writer, so one file, for the whole run"
     assert {s.dataclassification for s in signals} == {"internal"} and not any(s.job for s in signals)
     assert compare_meaning(original, rebuilt_from(live, tmp_path)) == {}
 
@@ -142,39 +145,109 @@ def test_a_task_retried_by_eval_set(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     assert compare_meaning(Path(logs[0].location), rebuilt_from(live, tmp_path)) == {}
 
 
-def test_a_run_killed_in_the_middle_of_a_sample_and_started_again(tmp_path: Path) -> None:
+def tool_calls(signals: list[Signal], function: str) -> list[Signal]:
+    return [s for s in signals if name_of(s) == "tool" and (s.data or {}).get("function") == function]
+
+
+def kill_then_run_again(
+    tmp_path: Path, arguments: list[str], hold: dict[str, str], ready: Callable[[list[Signal]], bool]
+) -> tuple[list[Signal], Path]:
+    """Run, SIGKILL once the signals written so far satisfy `ready`, run again in the same folders.
+
+    Returns both runs' signals and the log the second run wrote. `hold` is the environment that
+    makes the first run stop and wait where the test wants to kill it.
+    """
     live, log_dir = tmp_path / "signals", tmp_path / "logs"
-    command = [sys.executable, "-m", "tests.run_small", str(log_dir)]
+    command = [sys.executable, "-m", "tests.run_small", str(log_dir), *arguments]
     env = {**os.environ, "METR_SIGNALS_TO": str(live)}
 
-    first = subprocess.Popen(command, cwd=REPO, env={**env, "TEST_SLOW_SECONDS": "300"})
+    first = subprocess.Popen(command, cwd=REPO, env={**env, **hold})
     try:
-        # Wait until q1 has ended and q2's slow tool call has started: its first signal is
-        # written while the tool is still running.
         deadline = time.monotonic() + 90
-        while True:
-            seen = read_signals(live) if live.exists() else []
-            ended = [s for s in seen if name_of(s) == "sample_end"]
-            running = [s for s in seen if name_of(s) == "tool" and (s.data or {}).get("function") == "slow_double"]
-            if ended and running and (running[-1].data or {}).get("pending"):
-                break
+        while not ready(read_signals(live) if live.exists() else []):
             assert first.poll() is None, "the first run ended before it could be killed"
-            assert time.monotonic() < deadline, "the first run never reached q2's slow tool call"
+            assert time.monotonic() < deadline, "the first run never got to where the test kills it"
             time.sleep(0.2)
     finally:
         first.send_signal(os_signal.SIGKILL)
         first.wait()
 
     subprocess.run(command, cwd=REPO, env=env, check=True, timeout=120)
-
     signals = read_signals(live)
     assert len({s.source.split("/")[2] for s in signals}) == 2, "two runs, so two starts of `source`"
-    # The killed run leaves its unfinished log behind; the second run writes a new one that
-    # holds q1 from the first run and q2 from its own.
+    # The killed run leaves its unfinished log behind; the second run writes a new one.
     final = max(log_dir.glob("*.eval"))
     finished = read_eval_log(str(final))
     assert finished.status == "success" and len(finished.samples or []) == 2
-    assert compare_meaning(final, rebuilt_from(live, tmp_path)) == {}
+    return signals, final
+
+
+def test_a_run_killed_in_the_middle_of_a_sample_and_started_again(tmp_path: Path) -> None:
+    def q2_is_in_its_slow_tool_call(seen: list[Signal]) -> bool:
+        # Its first signal is written while the tool is still running.
+        running = tool_calls(seen, "slow_double")
+        ended = any(name_of(s) == "sample_end" for s in seen)
+        return ended and bool(running) and bool((running[-1].data or {}).get("pending"))
+
+    signals, final = kill_then_run_again(tmp_path, [], {"TEST_SLOW_SECONDS": "300"}, q2_is_in_its_slow_tool_call)
+    # The second run's log holds q1 from the first run and q2 from its own.
+    assert compare_meaning(final, rebuilt_from(tmp_path / "signals", tmp_path)) == {}
+    assert [name_of(s) for s in signals].count("sample_end") == 2
+
+
+def test_a_sample_resumed_from_a_checkpoint(tmp_path: Path) -> None:
+    def q2_is_in_its_third_turn(seen: list[Signal]) -> bool:
+        q2_calls = [s for s in tool_calls(seen, "counted_add") if (s.data or {}).get("arguments", {}).get("x") == 20]
+        return len({s.originid for s in q2_calls}) == 3 and bool((q2_calls[-1].data or {}).get("pending"))
+
+    # The agent takes a checkpoint after every turn. Killed in q2's third turn, the second run
+    # resumes q2 from the checkpoint after its second.
+    signals, final = kill_then_run_again(tmp_path, ["checkpoints"], {"TEST_HANG_AT_TURN": "3"}, q2_is_in_its_third_turn)
+    assert compare_meaning(final, rebuilt_from(tmp_path / "signals", tmp_path)) == {}
+
+    # Inspect gives the resumed sample a new uuid, so it is a new stream. The events restored
+    # from the checkpoint are in it under the ids Inspect gave them in the killed run.
+    ended = {s.subject for s in signals if name_of(s) == "sample_end"}
+    event_ids = {
+        subject: {s.originid for s in signals if s.subject == subject and s.originid}
+        for subject in dict.fromkeys(s.subject for s in signals if (s.subject or "").startswith("sample/"))
+    }
+    (killed,) = [subject for subject in event_ids if subject not in ended]
+    resumed = list(event_ids)[-1]
+    assert event_ids[killed] & event_ids[resumed]
+
+
+def test_a_run_on_trio(tmp_path: Path) -> None:
+    """Inspect's other async backend. `Buffered` sends on a thread of its own, so the backend does not matter."""
+    live, log_dir = tmp_path / "signals", tmp_path / "logs"
+    env = {**os.environ, "METR_SIGNALS_TO": str(live), "INSPECT_ASYNC_BACKEND": "trio"}
+    subprocess.run([sys.executable, "-m", "tests.run_small", str(log_dir)], cwd=REPO, env=env, check=True, timeout=120)
+
+    signals = read_signals(live)
+    no_gaps(signals)
+    assert [name_of(s) for s in signals].count("sample_end") == 2
+    assert compare_meaning(max(log_dir.glob("*.eval")), rebuilt_from(live, tmp_path)) == {}
+
+
+def test_a_destination_that_cannot_be_written_does_not_stop_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    not_a_directory = tmp_path / "a-file"
+    not_a_directory.write_text("")
+    monkeypatch.setenv("METR_SIGNALS_TO", str(not_a_directory / "signals"))
+    monkeypatch.setattr(SignalHooks, "flush_seconds", 0.2)
+
+    started = time.monotonic()
+    logs = inspect_eval(
+        tasks.small_task(),
+        model=get_model("mockllm/model", custom_outputs=tasks.scripted_small),
+        log_dir=str(tmp_path / "logs"),
+        log_format="eval",
+        display="none",
+    )
+    # Each sample, the task and the run wait `flush_seconds` for their signals, then carry on.
+    assert logs[0].status == "success" and len(logs[0].samples or []) == 2
+    assert time.monotonic() - started < 30
 
 
 def test_signals_under_a_hawk_job_have_the_keys_the_bus_will_check(

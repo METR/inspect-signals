@@ -8,12 +8,11 @@ METR_SIGNALS_JOB  the Hawk job this run belongs to. Hawk knows it and Inspect do
 Events come from a subscription to each sample's transcript, which is how Inspect feeds its own
 log: the subscriber is called when an event is recorded, in progress or not, and again when it
 changes. It is called where it may not wait, so signals go into a `Buffered` writer, and the
-hook waits for them to be written when a sample ends and when a task ends.
+hook waits for them to be written when a sample ends, when a task ends and when the run ends.
 """
 
 from __future__ import annotations
 
-import asyncio
 import datetime
 import os
 from collections.abc import Callable, Mapping
@@ -48,9 +47,12 @@ def _text_back(value: Any, attachments: Mapping[str, str]) -> Any:
 
 
 class SignalHooks(Hooks):
+    # How long the end of a sample, a task or the run waits for signals to be written before the
+    # hook gives up, Inspect logs the error, and the run carries on.
+    flush_seconds = 30.0
+
     def __init__(self) -> None:
         self._out: Buffered | None = None
-        self._loop: asyncio.AbstractEventLoop | None = None
         self._runs: dict[str, InspectSignals] = {}
         self._samples: dict[str, SampleEvents] = {}
         self._unsubscribe: dict[str, Callable[[], None]] = {}
@@ -65,15 +67,13 @@ class SignalHooks(Hooks):
         return False
 
     def _put(self, signals: list[Signal]) -> None:
-        loop = asyncio.get_running_loop()
-        if self._out is None or self._loop is not loop:
-            # One writer per event loop: Inspect starts a new loop for each eval() call.
-            self._out, self._loop = Buffered(open_writer(os.environ[TO_ENV])), loop
+        if self._out is None:
+            self._out = Buffered(open_writer(os.environ[TO_ENV]), close_seconds=self.flush_seconds)
         self._out.put(signals)
 
     async def _flush(self) -> None:
         if self._out is not None:
-            await self._out.flush()
+            await self._out.flush(self.flush_seconds)
 
     def _run(self, run_id: str, eval_set_id: str | None) -> InspectSignals:
         if run_id not in self._runs:
@@ -153,6 +153,6 @@ class SignalHooks(Hooks):
     @override
     async def on_run_end(self, data: RunEnd) -> None:
         self._runs.pop(data.run_id, None)
-        if self._out is not None and self._loop is asyncio.get_running_loop():
+        if self._out is not None:
             out, self._out = self._out, None
             await out.close()

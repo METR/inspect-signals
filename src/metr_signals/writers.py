@@ -18,11 +18,14 @@ from __future__ import annotations
 import asyncio
 import datetime
 import logging
+import threading
 import uuid
 from collections import deque
 from collections.abc import AsyncIterator, Iterator, Sequence
 from pathlib import Path
 from typing import IO, Protocol, runtime_checkable
+
+import anyio.to_thread
 
 from metr_signals.signal import Signal
 
@@ -126,79 +129,100 @@ class DirectoryReader:
 
 
 class Buffered:
-    """Takes signals without making the caller wait; a background task hands them to `inner`.
+    """Takes signals without making the caller wait; a thread of its own hands them to `inner`.
 
     For a publisher that is called where it may not wait, such as a transcript subscriber. `put`
     returns at once. Signals the inner writer could not take yet are sent again; ones it rejects
-    are dropped and reported by the next `flush`. Runs on asyncio.
+    are dropped and reported by the next `flush`.
+
+    The inner writer runs on the thread's own asyncio loop, whatever the caller runs on, so the
+    caller's loop never waits on a destination and may be asyncio or trio. This is how
+    OpenTelemetry's batch processors send.
     """
 
-    def __init__(self, inner: Writer, retry_after: float = 1.0) -> None:
+    def __init__(self, inner: Writer, retry_after: float = 1.0, close_seconds: float = 5.0) -> None:
         self.inner = inner
         self.retry_after = retry_after
+        self.close_seconds = close_seconds
         self._pending: deque[Signal] = deque()
         self._accepted = 0
-        self._settled = 0  # delivered or rejected
-        self._progress = asyncio.Condition()
-        self._wake = asyncio.Event()
-        self._task: asyncio.Task[None] | None = None
-        self._rejection: SignalsNotWritten | None = None
+        self._settled = 0  # written or rejected
+        self._rejected: list[Signal] = []
         self._failure: str | None = None
+        self._closing = False
+        self._changed = threading.Condition()
+        self._thread: threading.Thread | None = None
 
     def put(self, signals: Sequence[Signal]) -> None:
-        self._pending.extend(signals)
-        self._accepted += len(signals)
-        if self._task is None:
-            self._task = asyncio.get_running_loop().create_task(self._run())
-        self._wake.set()
+        with self._changed:
+            if self._closing:
+                raise SignalsNotWritten(signals, "the writer is closed")
+            self._pending.extend(signals)
+            self._accepted += len(signals)
+            if self._thread is None:
+                self._thread = threading.Thread(target=self._send, name="metr-signals", daemon=True)
+                self._thread.start()
+            self._changed.notify_all()
 
     async def write(self, signals: Sequence[Signal]) -> None:
         self.put(signals)
 
     async def flush(self, timeout: float | None = None) -> None:
-        target = self._accepted
-        try:
-            async with asyncio.timeout(timeout), self._progress:
-                await self._progress.wait_for(lambda: self._settled >= target)
-        except TimeoutError:
-            raise SignalsNotWritten(list(self._pending), self._failure or f"not delivered in {timeout} s") from None
-        if self._rejection is not None:
-            rejection, self._rejection = self._rejection, None
-            raise SignalsNotWritten([], rejection.reason, rejection.rejected)
+        await anyio.to_thread.run_sync(self._wait, timeout, abandon_on_cancel=True)
 
     async def close(self) -> None:
+        """Waits up to `close_seconds` for what is left to be written, then stops the thread."""
         try:
-            await self.flush(timeout=5 * self.retry_after)
+            await self.flush(self.close_seconds)
         finally:
-            if self._task is not None:
-                self._task.cancel()
-                self._task = None
-            if isinstance(self.inner, Closer):
-                await self.inner.close()
+            with self._changed:
+                self._closing = True
+                self._changed.notify_all()
+            if self._thread is not None:
+                await anyio.to_thread.run_sync(self._thread.join)
 
-    async def _run(self) -> None:
-        while True:
-            await self._wake.wait()
-            self._wake.clear()
-            while self._pending:
-                batch = list(self._pending)
+    def _wait(self, timeout: float | None) -> None:
+        with self._changed:
+            target = self._accepted
+            arrived = self._changed.wait_for(lambda: self._settled >= target, timeout)
+            rejected, self._rejected = self._rejected, []
+            if not arrived:
+                reason = self._failure or f"not written within {timeout} s"
+                raise SignalsNotWritten(list(self._pending), reason, rejected)
+            if rejected:
+                raise SignalsNotWritten([], self._failure or "rejected", rejected)
+
+    def _send(self) -> None:
+        loop = asyncio.new_event_loop()
+        try:
+            while True:
+                with self._changed:
+                    self._changed.wait_for(lambda: bool(self._pending) or self._closing)
+                    if self._closing:
+                        break
+                    batch = list(self._pending)
+                unwritten: Sequence[Signal] = ()
+                rejected: Sequence[Signal] = ()
+                reason = None
                 try:
-                    await self.inner.write(batch)
-                    unwritten: list[Signal] = []
+                    loop.run_until_complete(self.inner.write(batch))
                 except SignalsNotWritten as error:
-                    unwritten = error.unwritten
-                    self._failure = error.reason
-                    if error.rejected:
-                        self._rejection = error
+                    unwritten, rejected, reason = error.unwritten, error.rejected, error.reason
                     logger.warning("signals not written: %s", error)
-                for _ in batch:
-                    self._pending.popleft()
-                self._pending.extendleft(reversed(unwritten))
-                async with self._progress:
+                with self._changed:
+                    for _ in batch:
+                        self._pending.popleft()
+                    self._pending.extendleft(reversed(unwritten))
                     self._settled += len(batch) - len(unwritten)
-                    self._progress.notify_all()
-                if unwritten:
-                    await asyncio.sleep(self.retry_after)
+                    self._rejected.extend(rejected)
+                    self._failure = reason
+                    self._changed.notify_all()
+                    if unwritten:
+                        self._changed.wait_for(lambda: self._closing, self.retry_after)
+            if isinstance(self.inner, Closer):
+                loop.run_until_complete(self.inner.close())
+        finally:
+            loop.close()
 
 
 def open_writer(address: str) -> Writer:

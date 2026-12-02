@@ -7,6 +7,7 @@ from typing import Any
 
 import anyio
 from inspect_ai import Epochs, Task
+from inspect_ai.agent import react
 from inspect_ai.dataset import Sample
 from inspect_ai.event import Timeline, TimelineEvent, TimelineSpan
 from inspect_ai.log import transcript
@@ -153,8 +154,9 @@ def slow_double():
         Args:
             x: the number
         """
-        if x == 20:
-            # Sample q2 only, so a test can kill the run while q2's tool call is in progress.
+        if x == 20 or "TEST_SLOW_EVERY_SAMPLE" in os.environ:
+            # Sample q2 only unless told otherwise, so a test can kill the run while q2's tool
+            # call is in progress and q1 has already ended.
             await anyio.sleep(float(os.environ.get("TEST_SLOW_SECONDS", "0")))
         return 2 * x
 
@@ -187,5 +189,54 @@ def small_task() -> Task:
             Sample(id="q2", input="add 20 and 22", target="42"),
         ],
         solver=[system_message(SYSTEM), use_tools(add(), slow_double()), generate()],
+        scorer=includes(),
+    )
+
+
+Q2_TURNS = 4
+
+
+@tool
+def counted_add():
+    q2_calls = 0
+
+    async def execute(x: int, y: int) -> int:
+        """Add two numbers.
+
+        Args:
+            x: first number
+            y: second number
+        """
+        nonlocal q2_calls
+        if x == 20:
+            q2_calls += 1
+            if q2_calls == int(os.environ.get("TEST_HANG_AT_TURN", "0")):
+                # Sample q2 only, so a test can kill the run at a turn of its choosing.
+                await anyio.sleep(600)
+        return x + y
+
+    return execute
+
+
+def scripted_agent(input: list[Any], tools: list[Any], tool_choice: Any, config: Any) -> ModelOutput:
+    results = [m.text for m in input if m.role == "tool"]
+    question = next(m.text for m in input if m.role == "user")
+    x, y = (int(n) for n in question.split() if n.isdigit())
+    if len(results) >= (Q2_TURNS if x == 20 else 1):
+        call = ToolCall(id=f"submit_{len(results)}", function="submit", arguments={"answer": f"The answer is {x + y}"})
+    else:
+        call = ToolCall(id=f"add_{len(results)}", function="counted_add", arguments={"x": x, "y": y})
+    message = ChatMessageAssistant(content=f"Step {len(results) + 1}.", tool_calls=[call])
+    return ModelOutput(model="mockllm/model", choices=[ChatCompletionChoice(message=message, stop_reason="tool_calls")])
+
+
+def agent_task() -> Task:
+    """A ReAct agent, whose loop is what takes checkpoints: q1 takes one turn and q2 takes four."""
+    return Task(
+        dataset=[
+            Sample(id="q1", input="add 2 and 3", target="5"),
+            Sample(id="q2", input="add 20 and 22", target="42"),
+        ],
+        solver=react(tools=[counted_add()]),
         scorer=includes(),
     )

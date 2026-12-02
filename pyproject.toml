@@ -4,7 +4,7 @@ version = "0.0.1"
 description = "Signals (CloudEvents) and where they go, and Inspect as a publisher of them."
 readme = "README.md"
 requires-python = ">=3.13"
-dependencies = ["inspect-ai>=0.3.292", "pydantic>=2.9"]
+dependencies = ["inspect-ai>=0.3.292", "pydantic>=2.9", "anyio>=4.4"]
 
 [project.scripts]
 metr-signals = "metr_signals.inspect.cli:main"
@@ -13,7 +13,7 @@ metr-signals = "metr_signals.inspect.cli:main"
 metr_signals = "metr_signals.inspect._registry"
 
 [dependency-groups]
-dev = ["pytest>=8", "ruff>=0.8", "basedpyright>=1.20"]
+dev = ["pytest>=8", "ruff>=0.8", "basedpyright>=1.20", "trio>=0.27"]
 
 [build-system]
 requires = ["hatchling"]
