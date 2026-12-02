@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import base64
 import os
+import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +33,10 @@ from pydantic import Field
 
 SYSTEM = "You are a careful calculator. " + "Always use the tools you are given rather than doing sums yourself. " * 3
 FAIL_ONCE_FOR: set[tuple[int, int]] = set()
+# A test puts a function here to have something happen in the middle of a sample, inside a tool call.
+WHEN_ADD_IS_CALLED: list[Callable[[], None]] = []
+# When the scripted model of the small task was called (time.monotonic()).
+MODEL_CALLS: list[float] = []
 
 
 class Progress(StoreModel):
@@ -49,6 +55,8 @@ def add():
         if (x, y) in FAIL_ONCE_FOR:
             FAIL_ONCE_FOR.discard((x, y))
             raise RuntimeError("scripted failure, first attempt only")
+        while WHEN_ADD_IS_CALLED:
+            WHEN_ADD_IS_CALLED.pop()()
         return x + y
 
     return execute
@@ -175,6 +183,7 @@ def slow_double():
 
 def scripted_small(input: list[Any], tools: list[Any], tool_choice: Any, config: Any) -> ModelOutput:
     note("model-called")
+    MODEL_CALLS.append(time.monotonic())
     results = [m.text for m in input if m.role == "tool"]
     if len(results) >= 2:
         return ModelOutput.from_content(

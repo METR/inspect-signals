@@ -13,6 +13,7 @@ Exporters for S3 and EventBridge come with the bus.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import datetime
 import hashlib
@@ -75,16 +76,20 @@ class DirectoryExporter:
     A file is named by the time the exporter started and a random token, so a directory's files
     sort in the order they were started and two exporters never share a file.
 
-    A write that fails part-way (a full disk) can leave half a line in the file. The signals
-    whose lines are not whole in the file are reported as retriable failures, and the next write
-    ends the half line before it adds its own. So a file can hold a line that is not JSON, which
-    `DirectoryReader` passes over, and never holds a signal twice.
+    A write that fails part-way (a full disk) can leave the file ending in the middle of a line.
+    The signals whose text is not all in the file are reported as retriable failures, and the
+    next write ends that line before it adds its own. So a file can hold a line that is not
+    JSON, which `DirectoryReader` passes over, and never holds a signal twice.
     """
 
     def __init__(self, directory: str | Path) -> None:
         self.directory = Path(directory)
         self._file: io.FileIO | None = None
-        self._half_line = False
+        self._unended = False  # the file's last line has no newline yet
+
+    def _open(self, path: Path) -> io.FileIO:
+        # Unbuffered, so the count each write returns is what is in the file.
+        return path.open("ab", buffering=0)
 
     def export(self, signals: Sequence[Signal]) -> list[Failure]:
         failures: list[Failure] = []
@@ -97,32 +102,34 @@ class DirectoryExporter:
             except ValueError as error:
                 failures.append(Failure(signal, False, f"not JSON: {error}"))
 
-        ends_half_line = b"\n" if self._half_line else b""
-        data = ends_half_line + b"".join(lines)
+        ends_last_line = b"\n" if self._unended else b""
+        data = ends_last_line + b"".join(lines)
         written = 0
         try:
             if self._file is None:
                 self.directory.mkdir(parents=True, exist_ok=True)
                 started = datetime.datetime.now(datetime.UTC).strftime("%Y%m%dT%H%M%S.%fZ")
-                path = self.directory / f"{started}-{uuid.uuid4().hex[:8]}.jsonl"
-                # Unbuffered, so the count each write returns is what is in the file.
-                self._file = path.open("ab", buffering=0)
+                self._file = self._open(self.directory / f"{started}-{uuid.uuid4().hex[:8]}.jsonl")
             while written < len(data):
                 written += self._file.write(memoryview(data)[written:])
-            self._half_line = False
+            self._unended = False
         except OSError as error:
-            # Count the lines that are whole in the file; the signals after them go again.
-            whole, end = 0, len(ends_half_line)
-            while whole < len(lines) and end + len(lines[whole]) <= written:
-                end += len(lines[whole])
-                whole += 1
-            if written >= len(ends_half_line):
-                self._half_line = written > end
-            failures += [Failure(signal, True, str(error)) for signal in taken[whole:]]
+            # Count the signals whose text is all in the file. One that lacks only its newline
+            # is there: the next write supplies the newline. The signals after them go again.
+            there, end = 0, len(ends_last_line)
+            while there < len(lines) and end + len(lines[there]) - 1 <= written:
+                end += len(lines[there])
+                there += 1
+            if written >= len(ends_last_line):
+                self._unended = written != end
+            failures += [Failure(signal, True, str(error)) for signal in taken[there:]]
         return failures
 
     def shutdown(self) -> None:
         if self._file is not None:
+            if self._unended:
+                with contextlib.suppress(OSError):
+                    self._file.write(b"\n")
             self._file.close()
             self._file = None
 
@@ -145,8 +152,12 @@ class DirectoryPayloads:
             path.parent.mkdir(parents=True, exist_ok=True)
             # Written under another name and then renamed, so a reader never finds half a payload.
             partial = path.with_name(f"{path.name}.{uuid.uuid4().hex[:8]}.partial")
-            partial.write_bytes(payload)
-            partial.replace(path)
+            try:
+                partial.write_bytes(payload)
+                partial.replace(path)
+            except OSError:
+                partial.unlink(missing_ok=True)
+                raise
         return f"{self.FOLDER}/{path.name}"
 
     def get(self, pointer: str) -> bytes:
@@ -174,8 +185,9 @@ class Offload:
         out: list[Signal] = []
         for position, signal in enumerate(signals):
             if signal.data is not None and self._too_long(signal):
+                body = signal.body_bytes()
                 try:
-                    lighter = signal.without_body(self.payloads.store(signal.body_bytes()))
+                    lighter = signal.without_body(self.payloads.store(body), body)
                 except OSError as error:
                     # Nothing after it goes either, so the destination gets signals in order.
                     reason = f"a payload could not be stored: {error}"

@@ -41,17 +41,25 @@ class Processor(Protocol):
         """
         ...
 
-    async def shutdown(self) -> None: ...
+    async def shutdown(self, timeout: float | None = None) -> bool:
+        """`force_flush`, then close the destination. False if signals were still unwritten and are lost."""
+        ...
 
 
 class SimpleProcessor:
     """Exports inside `emit`: for a destination as quick as a local file.
 
     When an export fails with a retriable failure, the signal stays here, ahead of every signal
-    emitted after it, and the lot is exported again `retry_after` seconds later, by the next
-    `emit` or by a `force_flush` that is waiting. A signal the destination refuses is dropped.
-    While signals are unwritten a warning says so every `log_every` seconds, with how many, for
-    how long and the destination's last error; refusals are reported at the same rate.
+    emitted after it. The lot is exported again by the next `emit` that comes `retry_after`
+    seconds or more after the failure, and once every `retry_after` seconds by a `force_flush`
+    that is waiting. Nothing here runs on its own, so with no signal emitted and no
+    `force_flush` waiting, nothing is exported again. A signal the destination refuses is dropped.
+
+    `force_flush` and `shutdown` do the logging, never `emit`: a warning when signals start
+    going unwritten and every `log_every` seconds while they are (how many, for how long, the
+    destination's last error), one when they are written again, and an error for refusals.
+    Under Inspect `emit` runs inside the function Inspect calls with each event, and a warning
+    logged there becomes an event Inspect does not report to that function.
     """
 
     def __init__(self, exporter: Exporter, retry_after: float = 1.0, log_every: float = 60.0) -> None:
@@ -62,8 +70,10 @@ class SimpleProcessor:
         self._failed_at = 0.0  # when an export last failed
         self._failing_since: float | None = None
         self._warned_at: float | None = None
-        self._refused = 0  # since the last time refusals were logged
+        self._refused = 0  # since refusals were last reported
+        self._last_refusal = ""
         self._refusals_said_at: float | None = None
+        self._to_say: list[tuple[int, str]] = []
 
     def emit(self, signal: Signal) -> None:
         self._unwritten.append(signal)
@@ -72,7 +82,10 @@ class SimpleProcessor:
 
     async def force_flush(self, timeout: float | None = None) -> bool:
         deadline = None if timeout is None else time.monotonic() + timeout
-        while self._unwritten:
+        while True:
+            self._say()
+            if not self._unwritten:
+                return True
             now = time.monotonic()
             again_at = self._failed_at + self.retry_after
             if now >= again_at:
@@ -81,11 +94,13 @@ class SimpleProcessor:
                 return False
             else:
                 await anyio.sleep(min(again_at, deadline or again_at) - now)
-        return True
 
-    async def shutdown(self) -> None:
-        await self.force_flush()
+    async def shutdown(self, timeout: float | None = None) -> bool:
+        written = await self.force_flush(timeout)
+        if not written:
+            logger.error("%d signal(s) were still unwritten at shutdown and are lost", len(self._unwritten))
         self.exporter.shutdown()
+        return written
 
     def _export(self) -> None:
         failures = self.exporter.export(self._unwritten)
@@ -93,7 +108,6 @@ class SimpleProcessor:
         refused = [failure for failure in failures if not failure.retriable]
         self._unwritten = [signal for signal in self._unwritten if signal.id in again]
         now = time.monotonic()
-        say: list[tuple[int, str]] = []
 
         if again:
             self._failed_at = now
@@ -102,23 +116,30 @@ class SimpleProcessor:
             if self._warned_at is None or now - self._warned_at >= self.log_every:
                 self._warned_at = now
                 waited, reason = now - self._failing_since, next(iter(again.values()))
-                say.append((logging.WARNING, f"{len(again)} signal(s) not written for {waited:.0f} seconds: {reason}"))
+                self._to_say.append(
+                    (logging.WARNING, f"{len(again)} signal(s) not written for {waited:.0f} seconds: {reason}")
+                )
         elif self._failing_since is not None:
             waited, self._failing_since = now - self._failing_since, None
-            say.append((logging.WARNING, f"signals are being written again, after {waited:.0f} seconds"))
+            self._to_say.append((logging.WARNING, f"signals are being written again, after {waited:.0f} seconds"))
 
-        self._refused += len(refused)
-        if refused and (self._refusals_said_at is None or now - self._refusals_said_at >= self.log_every):
-            count, self._refused, self._refusals_said_at = self._refused, 0, now
+        if refused:
             last = refused[-1]
-            where = f"{last.signal.type} {last.signal.sequence} of {last.signal.source}"
-            say.append((logging.ERROR, f"{count} signal(s) refused and dropped, the last {where}: {last.reason}"))
+            self._refused += len(refused)
+            self._last_refusal = f"{last.signal.type} {last.signal.sequence} of {last.signal.source}: {last.reason}"
 
-        # Said last, and no more than once in `log_every` seconds of each kind. Under Inspect a
-        # warning is itself recorded as an event of the sample, which comes back to `emit`
-        # before the logging call returns: by then everything above has to be settled, and a
-        # destination that refuses every signal must not make each refusal log another.
-        for level, message in say:
+    def _say(self) -> None:
+        said, self._to_say = self._to_say, []
+        now = time.monotonic()
+        # Refusals are reported no more than once in `log_every` seconds. Under Inspect the
+        # report is itself an event, so its signal comes here; a destination that refuses
+        # every signal would otherwise have each report cause the next.
+        if self._refused and (self._refusals_said_at is None or now - self._refusals_said_at >= self.log_every):
+            said.append(
+                (logging.ERROR, f"{self._refused} signal(s) refused and dropped, the last {self._last_refusal}")
+            )
+            self._refused, self._refusals_said_at = 0, now
+        for level, message in said:
             logger.log(level, message)
 
 

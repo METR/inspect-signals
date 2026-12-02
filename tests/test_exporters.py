@@ -7,13 +7,16 @@ one place these tests do not use the real thing. The full disk is a real file-si
 from __future__ import annotations
 
 import asyncio
+import errno
 import hashlib
+import io
 import json
 import logging
 import subprocess
 import sys
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -147,14 +150,17 @@ def test_a_processor_keeps_what_it_can_still_send_and_drops_what_was_refused(
         destination.down = True
         for signal in numbered(4, start=1):
             processor.emit(signal)
+        # The first of the four was tried and failed; the three after it, inside `retry_after`, were not.
+        assert destination.calls == 2
+        assert caplog.text == "", "`emit` does not log"
         assert not await processor.force_flush(0.2)
-        assert destination.has == [0]
+        assert destination.has == [0] and destination.calls > 2
 
         destination.down = False
         assert await processor.force_flush()
-        # In order, without the one the destination refused, which was logged and dropped.
+        # In order, without the one the destination refused, which was dropped.
         assert destination.has == [0, 1, 2, 4]
-        await processor.shutdown()
+        assert await processor.shutdown()
 
     with caplog.at_level(logging.WARNING, logger="metr_signals.processors"):
         asyncio.run(main())
@@ -162,6 +168,91 @@ def test_a_processor_keeps_what_it_can_still_send_and_drops_what_was_refused(
     assert caplog.text.count("signal(s) not written for 0 seconds: down") == 1
     assert caplog.text.count("signals are being written again") == 1
     assert "1 signal(s) refused and dropped, the last org.metr.test.thing.v1" in caplog.text
+
+
+def test_a_destination_that_refuses_every_signal_does_not_hold_or_loop(caplog: pytest.LogCaptureFixture) -> None:
+    class RefusesAll(Destination):
+        def export(self, signals: Sequence[Signal]) -> list[Failure]:
+            self.calls += 1
+            return [Failure(signal, False, "refused") for signal in signals]
+
+    async def main() -> None:
+        processor = SimpleProcessor(RefusesAll())
+        for signal in numbered(3):
+            processor.emit(signal)
+        assert await processor.force_flush(1)
+        assert await processor.shutdown(1)
+
+    with caplog.at_level(logging.WARNING, logger="metr_signals.processors"):
+        asyncio.run(main())
+    assert caplog.text.count("refused and dropped") == 1 and "3 signal(s) refused" in caplog.text
+
+
+def test_shutdown_with_a_timeout_gives_up_and_says_what_is_lost(caplog: pytest.LogCaptureFixture) -> None:
+    async def main() -> None:
+        destination = Destination()
+        destination.down = True
+        processor = SimpleProcessor(destination, retry_after=0.05)
+        processor.emit(numbered(1)[0])
+        assert not await processor.shutdown(0.2)
+
+    asyncio.run(main())
+    assert "1 signal(s) were still unwritten at shutdown and are lost" in caplog.text
+
+
+class CutOnce(DirectoryExporter):
+    """A directory whose file takes `room` more bytes and then, once, has no space left."""
+
+    def __init__(self, directory: Path, room: int) -> None:
+        super().__init__(directory)
+        self.room: int | None = room
+
+    def _open(self, path: Path) -> io.FileIO:
+        real = super()._open(path)
+        exporter = self
+
+        class File(io.FileIO):
+            def write(self, data: Any) -> int:
+                if exporter.room is None:
+                    return real.write(data)
+                if exporter.room == 0:
+                    exporter.room = None
+                    raise OSError(errno.ENOSPC, "No space left on device")
+                # As the operating system does it: the write that runs out of room says how
+                # many bytes went in, and the one after it fails.
+                room, exporter.room = exporter.room, 0
+                return real.write(bytes(data)[:room])
+
+        return File(real.fileno(), "ab", closefd=False)
+
+
+def test_a_write_cut_at_any_byte_loses_nothing_and_writes_nothing_twice(tmp_path: Path) -> None:
+    signals = numbered(3, pad=20)
+    lengths = [len(signal.to_json().encode()) + 1 for signal in signals]
+    for room in range(sum(lengths)):
+        directory = tmp_path / str(room)
+        exporter = CutOnce(directory, room)
+        # A signal is reported as a failure exactly when its text is not all in the file.
+        there = sum(1 for n in range(3) if sum(lengths[: n + 1]) - 1 <= room)
+        assert [failure.signal for failure in exporter.export(signals)] == signals[there:], room
+        assert exporter.export(signals[there:]) == []
+        exporter.shutdown()
+        assert n_of(read_signals(directory)) == [0, 1, 2], room
+
+
+def test_reading_a_signal_whose_payload_is_missing_or_not_the_one_stored(tmp_path: Path) -> None:
+    exporter = Offload(DirectoryExporter(tmp_path), LIMIT, DirectoryPayloads(tmp_path))
+    assert exporter.export(numbered(1, pad=3 * LIMIT)) == []
+    exporter.shutdown()
+    (payload,) = (tmp_path / "bodies").glob("*.json")
+
+    payload.write_bytes(payload.read_bytes().replace(b"x", b"y", 1))
+    with pytest.raises(ValueError, match="is not the one signal"):
+        read_signals(tmp_path)
+    payload.unlink()
+    with pytest.raises(FileNotFoundError):
+        read_signals(tmp_path)
+    assert [signal.data for signal in read_signals(tmp_path, payloads=False)] == [None]
 
 
 def test_a_disk_that_fills_in_the_middle_of_a_write(tmp_path: Path) -> None:

@@ -11,7 +11,7 @@ A signal is a CloudEvents 1.0 event. Its keys are defined in METR's [event spec]
 ```
 uv sync
 just demo    # a scripted eval with the hook on; prints each signal as it is written
-just test    # 20 tests, a little over a minute
+just test    # 27 tests, under two minutes
 ```
 
 `just demo` prints one line per signal while the eval runs: the stream, the signal's number in it, its type, and what it is about. Each sample's `slow_double` tool call takes three seconds, and its first signal is on screen for all of them:
@@ -139,16 +139,19 @@ For a local directory the hook builds `SimpleProcessor(Offload(DirectoryExporter
 - `Offload` passes a signal on unless its JSON is over the limit, in which case it stores `data` first and passes the signal on with `dataref` and `datasha256` in its place.
 - `SimpleProcessor` calls `export` inside `emit`, so a signal is in the file before `emit` returns.
 
-One difference from OpenTelemetry: a processor here keeps a signal whose failure is retriable, in order with those emitted after it, and exports it again a second later for as long as that takes. OpenTelemetry's processors drop it. A signal the destination refuses is logged and dropped. A network destination needs a queue and a thread between `emit` and `export` (OpenTelemetry's batch processor); that comes with the bus, behind the same `Processor`.
+One difference from OpenTelemetry: a processor here keeps a signal whose failure is retriable, in order with those emitted after it, and exports it again when the next signal is emitted or while a `force_flush` is waiting, at most once a second. Nothing in `SimpleProcessor` runs on its own, so with no signal emitted and nothing waiting, nothing is exported again. OpenTelemetry's processors drop it. A signal the destination refuses is logged and dropped. A network destination needs a queue and a thread between `emit` and `export` (OpenTelemetry's batch processor); that comes with the bus, behind the same `Processor`.
 
 ## What the hook does when signals cannot be written
 
 Inspect awaits a hook before every model call (`on_before_model_generate`). There, and at the end of each sample, each task and the run, the hook awaits `force_flush()` with no timeout.
 
-- No sample calls a model while any signal the run has emitted is unwritten.
+- When a model is called, every signal emitted before that wait began is written. The call's own signals (its messages and its in-progress event) are emitted after the wait, and the sample's next wait covers them.
 - Model calls and tool calls already under way run to their end, and their signals wait in memory.
-- A warning says how many signals are unwritten, for how long, and the destination's last error: once when it starts and then every 60 seconds.
+- A warning says how many signals are unwritten, for how long, and the destination's last error: once when it starts and then every 60 seconds. The waits log it, never `emit`: a warning logged inside the function Inspect calls with each event becomes an event Inspect does not report to that function.
 - When an export succeeds, every waiting sample goes on. The wait does not give up.
+- A value of `METR_SIGNALS_TO` there is no exporter for holds the run the same way, since nothing can be written.
+- A run that is being stopped (Ctrl-C) is the exception at its ends: Inspect ends a stopped sample where cancelling the wait cannot reach, so each end waits five seconds and then drops what is unwritten.
+- The time a sample spends held counts against its `time_limit` and `working_limit`. A sample whose limit passes while it is held ends with that limit, without another model call.
 
 What does not hold a run: a signal the destination refuses (dropped, so its stream has a gap in `sequence`), and a fault in the hook itself (Inspect logs a hook's error and carries on).
 
@@ -181,10 +184,12 @@ Each test in `tests/test_signals.py` runs a scripted eval (no provider is called
 | Two tasks in one run | Each task's log is rebuilt from the one directory, in Python and through `metr-signals compare`, `check` and `to-log`. |
 | Samples that go the ways a real run can, with `log_images` on and off | A sandbox whose setup script fails, so Inspect calls no attempt hook for the sample; an image in the input; a tool result that is half a surrogate pair, which UTF-8 cannot hold. |
 | A run whose signals cannot be written | The first sample reaches its first model call and stays there, with no model call made. When the directory can be written the run goes on by itself, and ends with every signal written. |
+| Signals that cannot be written from the middle of a sample | The destination goes down for two seconds inside a tool call. Neither sample calls a model in that time, and the rebuilt log is the same, the processor's own warnings included. |
+| A held run can be stopped | Held by an unwritable directory, and by an address there is no exporter for. Ctrl-C ends both. |
 | Signals under a Hawk job | `job`, `dataclassification`, and the `source` and `type` prefixes the bus will hold a runner to; `source` within EventBridge's 128 characters. |
 | Imports | `import metr_signals` does not import Inspect. |
 
-`tests/test_exporters.py` covers `Offload`, `SimpleProcessor` against a destination that is down and then refuses a signal, a disk that fills in the middle of a write (a real file-size limit), and a file with a line cut inside a character.
+`tests/test_exporters.py` covers `Offload`; `SimpleProcessor` against a destination that is down and then refuses a signal, and one that refuses everything; a write cut short at every byte position, after which nothing is lost and nothing is in the file twice; a disk that really fills (a file-size limit); and reading a directory whose payload is missing or altered.
 
 Also run on 2026-12-02, outside the test suite:
 

@@ -58,10 +58,11 @@ class Signal(pydantic.BaseModel):
         """`data` alone as JSON: what goes to storage when the signal is too big for its destination."""
         return _strict_json(self.data).encode()
 
-    def without_body(self, dataref: str) -> Signal:
-        """The signal as it travels when its body is in storage at `dataref`."""
-        digest = hashlib.sha256(self.body_bytes()).hexdigest()
-        return self.model_copy(update={"data": None, "dataref": dataref, "datasha256": digest})
+    def without_body(self, dataref: str, body: bytes) -> Signal:
+        """The signal as it travels when `body`, its `body_bytes()`, is in storage at `dataref`."""
+        return self.model_copy(
+            update={"data": None, "dataref": dataref, "datasha256": hashlib.sha256(body).hexdigest()}
+        )
 
     def with_body(self, body: bytes) -> Signal:
         """The signal with the body fetched from `dataref` put back, once it is seen to be the body that was stored."""

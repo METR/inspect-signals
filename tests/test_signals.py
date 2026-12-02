@@ -12,7 +12,7 @@ import signal as os_signal
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 
 import inspect_ai._util._async as inspect_async
@@ -24,8 +24,8 @@ from inspect_ai.model import get_model
 from inspect_ai.util import CheckpointConfig, TurnInterval
 
 import metr_signals.inspect._registry  # noqa: F401  registers the hook when the package isn't installed
-from metr_signals import Signal, exporters, read_signals
-from metr_signals.inspect import check_log, log_from_signals, logs_from_signals, signals_from_log
+from metr_signals import Exporter, Failure, Signal, SimpleProcessor, exporters, read_signals
+from metr_signals.inspect import check_log, hook, log_from_signals, logs_from_signals, signals_from_log
 from metr_signals.inspect.compare import compare_meaning, compare_stored
 from metr_signals.inspect.produce import IMAGE_REMOVED, name_of
 from tests import tasks
@@ -302,6 +302,96 @@ def test_a_run_makes_no_model_call_while_its_signals_cannot_be_written(tmp_path:
     no_gaps(live)
     assert [name_of(s) for s in read_signals(live)].count("sample_end") == 2
     assert compare_meaning(max(log_dir.glob("*.eval")), rebuilt_from(live, tmp_path)) == {}
+
+
+@pytest.mark.parametrize("destination", ["a-file-in-the-way/signals", "s3://no-exporter-for-this-yet/signals"])
+def test_a_held_run_can_be_stopped(tmp_path: Path, destination: str) -> None:
+    (tmp_path / "a-file-in-the-way").write_text("")
+    to = destination if "://" in destination else str(tmp_path / destination)
+    notes = tmp_path / "notes"
+    env = {**os.environ, "METR_SIGNALS_TO": to, "TEST_NOTES": str(notes)}
+
+    run = subprocess.Popen([sys.executable, "-m", "tests.run_small", str(tmp_path / "logs")], cwd=REPO, env=env)
+    try:
+        deadline = time.monotonic() + 90
+        while not (notes / "solver-ran").exists():
+            assert run.poll() is None and time.monotonic() < deadline, "the run never reached a model call"
+            time.sleep(0.1)
+        # Held at its first model call: by a destination that cannot be written, or by an
+        # address there is no exporter for, which publishes nothing and so may not go on either.
+        time.sleep(3)
+        assert run.poll() is None and not (notes / "model-called").exists()
+
+        # Ctrl-C ends it. A run being stopped gives its signals a few seconds, not for ever.
+        run.send_signal(os_signal.SIGINT)
+        run.wait(timeout=60)
+    finally:
+        if run.poll() is None:
+            run.kill()
+            run.wait()
+    assert not (notes / "model-called").exists()
+
+
+def test_signals_that_cannot_be_written_from_the_middle_of_a_sample(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    live = tmp_path / "signals"
+    monkeypatch.setenv("METR_SIGNALS_TO", str(live))
+
+    class DownForAWhile:
+        """The directory's exporter, with every export failing between `down_at` and `up_at`."""
+
+        def __init__(self, inner: Exporter) -> None:
+            self.inner = inner
+            self.down_at = self.up_at = 0.0
+
+        def go_down(self) -> None:
+            self.down_at = time.monotonic()
+            self.up_at = self.down_at + 2
+
+        def export(self, signals: Sequence[Signal]) -> list[Failure]:
+            if self.down_at <= time.monotonic() < self.up_at:
+                return [Failure(signal, True, "down") for signal in signals]
+            return self.inner.export(signals)
+
+        def shutdown(self) -> None:
+            self.inner.shutdown()
+
+    destinations: list[DownForAWhile] = []
+
+    def processor(address: str) -> SimpleProcessor:
+        destinations.append(DownForAWhile(exporters.open_exporter(address)))
+        return SimpleProcessor(destinations[-1], retry_after=0.1)
+
+    monkeypatch.setattr(hook, "open_processor", processor)
+    tasks.MODEL_CALLS.clear()
+    # The destination goes down inside a tool call, so the first signal it fails is one emitted
+    # from the function Inspect calls with each event.
+    tasks.WHEN_ADD_IS_CALLED.append(lambda: destinations[0].go_down())
+
+    logs = inspect_eval(
+        tasks.small_task(),
+        model=get_model("mockllm/model", custom_outputs=tasks.scripted_small),
+        log_dir=str(tmp_path / "logs"),
+        log_format="eval",
+        display="none",
+    )
+    assert logs[0].status == "success"
+    (destination,) = destinations
+    # No model was called while it was down, by either sample. The calls there were came before and after.
+    assert not [at for at in tasks.MODEL_CALLS if destination.down_at < at < destination.up_at]
+    assert [at for at in tasks.MODEL_CALLS if at >= destination.up_at]
+    # Nothing is missing, the processor's own warnings included: Inspect records them as events of the sample.
+    no_gaps(live)
+    rebuilt = rebuilt_from(live, tmp_path)
+    assert compare_meaning(Path(logs[0].location), rebuilt) == {}
+    warnings = [
+        event.message.message
+        for sample in read_eval_log(str(rebuilt)).samples or []
+        for event in sample.events
+        if event.event == "logger"
+    ]
+    assert any("not written" in text for text in warnings) and any("written again" in text for text in warnings)
 
 
 def test_two_tasks_in_one_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
