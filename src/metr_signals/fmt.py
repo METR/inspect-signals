@@ -62,7 +62,10 @@ class Signal(pydantic.BaseModel):
     subject: str
     sequence: str
     time: str
-    namespace: str = "default"
+    # Who may read it. "job": whoever may read the signal's `job`. "staff": any staff, for
+    # signals about shared infrastructure. Not "default", which is also a Kubernetes namespace,
+    # and Kubernetes and Hubble bodies carry those.
+    namespace: Literal["job", "staff"] = "job"
     lane: str | None = None
     job: str | None = None
     originid: str | None = None

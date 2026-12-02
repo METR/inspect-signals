@@ -23,7 +23,7 @@ type Signal = {
   dataschema: string;   // "urn:metr:inspect:<Inspect version>"
   subject: string;      // "sample/<sample uuid>" or "task/<task id>"
   time: string;
-  namespace: string;    // "default"; picks who may read it
+  namespace: "job" | "staff";  // who may read it: whoever may read `job`, or any staff
   job?: string;         // the eval set id
   originid?: string;    // Inspect's own id for the event
   lane?: string;        // "live" from the hook, "backfill" when read from a finished log
