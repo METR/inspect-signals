@@ -3,7 +3,7 @@
 Ready -> Retrying -> Ready            the worker retries on its own clock
 Ready | Retrying -> Draining -> Closed(lost=0)   once the exporter has shut down
 Retrying -> Draining -> Closed(lost=n)   the deadline passes
-any -> Closed(lost=n)                 the exporter raises
+Ready -> Retrying                     also when the exporter raises
 """
 
 from __future__ import annotations
@@ -224,19 +224,56 @@ def test_a_program_that_exits_without_shutdown_still_writes_what_is_queued(tmp_p
     assert n_of(read_signals(tmp_path)) == list(range(2000))
 
 
-def test_an_exporter_that_raises_ends_in_closed() -> None:
-    class Broken(Destination):
+def test_an_exporter_that_raises_is_tried_again_like_a_destination_that_is_down(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    class RaisesTwice(Destination):
         def export(self, signals: Sequence[Signal]) -> list[Failure]:
-            raise RuntimeError("an exporter returns failures, it does not raise")
+            if self.calls < 2:
+                self.calls += 1
+                raise RuntimeError("an exporter returns failures, it does not raise")
+            return super().export(signals)
 
     async def main() -> None:
-        numbered, destination = Numbered(), Broken()
-        processor = BatchProcessor(destination)
+        numbered, destination = Numbered(), RaisesTwice()
+        processor = BatchProcessor(destination, retry_after=0.05)
+        for signal in numbered(3):
+            processor.emit(signal)
+        # Nobody asks again: the worker's own clock does, and nothing is lost or out of order.
+        await until(lambda: destination.has == [0, 1, 2] and processor.state == Ready())
+        assert await processor.shutdown(5)
+        assert processor.state == Closed(lost=0)
+
+    with caplog.at_level(logging.WARNING, logger="metr_signals.processors"):
+        asyncio.run(main())
+    assert "trying again: the exporter raised RuntimeError" in caplog.text
+
+
+def test_behind_once_a_signal_has_gone_unwritten_for_longer_than_the_tolerance() -> None:
+    async def main() -> None:
+        numbered, destination = Numbered(), Destination()
+        processor = BatchProcessor(destination, tolerance=0.3, retry_after=0.05)
         processor.emit(numbered(1)[0])
-        await until(lambda: isinstance(processor.state, Closed))
-        assert processor.state == Closed(lost=1) and destination.is_shut_down
-        assert not await asyncio.wait_for(processor.force_flush(60), timeout=5)
-        assert not await processor.shutdown(60)
+        assert await processor.force_flush(5) and not processor.behind
+
+        destination.down = True
+        processor.emit(numbered(1)[0])
+        await until(lambda: isinstance(processor.state, Retrying))
+        # Unwritten, but not for long enough yet: a producer goes on without waiting.
+        assert not processor.behind
+        await asyncio.sleep(0.4)
+        assert processor.behind
+        # A signal emitted now is young, but the old one is still unwritten.
+        processor.emit(numbered(1)[0])
+        assert processor.behind
+
+        destination.down = False
+        assert await processor.force_flush(5) and not processor.behind
+        assert await processor.shutdown(5) and not processor.behind
+
+        # Closed, and a signal emitted now is lost: whoever emitted it should not go on.
+        processor.emit(numbered(1)[0])
+        assert processor.behind
 
     asyncio.run(main())
 

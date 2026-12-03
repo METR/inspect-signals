@@ -14,6 +14,7 @@ import math
 import re
 import uuid
 from collections import defaultdict
+from collections.abc import Collection
 from typing import Any, Literal
 
 import pydantic
@@ -59,17 +60,22 @@ class Signal(pydantic.BaseModel):
         """`data` alone as JSON: what goes to storage when the signal is too big for its destination."""
         return _strict_json(self.data).encode()
 
-    def without_data(self, dataref: str, data_bytes: bytes) -> Signal:
-        """The signal as it travels when `data_bytes`, what its `data_bytes()` returns, is in storage at `dataref`."""
+    def without_data(self, dataref: str, data_bytes: bytes, keep: Collection[str] = ()) -> Signal:
+        """The signal as it travels when `data_bytes`, what its `data_bytes()` returns, is in storage at `dataref`.
+
+        Of `data` it carries only the fields named in `keep`, the ones a consumer filters on. A
+        signal with a `dataref` never has all of its `data`.
+        """
+        kept = {field: value for field, value in (self.data or {}).items() if field in keep}
         return self.model_copy(
-            update={"data": None, "dataref": dataref, "datasha256": hashlib.sha256(data_bytes).hexdigest()}
+            update={"data": kept or None, "dataref": dataref, "datasha256": hashlib.sha256(data_bytes).hexdigest()}
         )
 
     def with_data(self, data_bytes: bytes) -> Signal:
-        """The signal with the `data` fetched from `dataref` put back, once it is seen to be what was stored."""
+        """The signal whole again, with the `data` fetched from `dataref`, once it is seen to be what was stored."""
         if hashlib.sha256(data_bytes).hexdigest() != self.datasha256:
             raise ValueError(f"the data at {self.dataref} is not the one signal {self.id} was sent with")
-        return self.model_copy(update={"data": json.loads(data_bytes)})
+        return self.model_copy(update={"data": json.loads(data_bytes), "dataref": None, "datasha256": None})
 
 
 def _strict_json(value: Any) -> str:

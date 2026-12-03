@@ -10,12 +10,12 @@ log: the subscriber is called when an event is recorded, in progress or not, and
 changes. It is an ordinary function that cannot await, so it hands each signal to a processor's
 `emit`.
 
-Inspect awaits the hook before every model call, and there the hook waits until every signal
-emitted so far is written. So while signals cannot be written, each sample stops at its next
-model call. The wait itself has no timeout. The time spent in it is not working time, so it is
+Inspect awaits the hook before every model call, and there the hook asks the processor whether
+it is behind: whether a signal has gone unwritten for longer than it tolerates (five seconds).
+If not, the hook returns at once. If so, the sample waits there until every signal emitted so
+far is written, however long that takes. The time spent waiting is not working time, so it is
 not charged to the sample's working limit; it is clock time, so the sample's time limit still
-runs, and a sample whose time limit passes while it waits ends there. Inspect records a model
-call's own events after this wait, so those are checked at the sample's next one.
+runs, and a sample whose time limit passes while it waits ends there.
 
 At the end of a run the hook shuts the processor down: it gets `shutdown_seconds` to write what
 is left, and then the run ends whatever happened.
@@ -44,8 +44,15 @@ from inspect_ai.hooks import (
 from inspect_ai.log import Transcript, read_eval_log_async, transcript
 from inspect_ai.util import suspend_working_limit
 
-from metr_signals.inspect.produce import InspectSignals, SampleEvents, local_producer, runner_producer
-from metr_signals.processors import Processor, open_processor
+from metr_signals import processors
+from metr_signals.inspect.produce import (
+    InspectSignals,
+    SampleEvents,
+    local_producer,
+    required_fields,
+    runner_producer,
+)
+from metr_signals.processors import Processor
 from metr_signals.signal import Signal
 
 logger = logging.getLogger(__name__)
@@ -53,6 +60,11 @@ logger = logging.getLogger(__name__)
 TO_ENV = "METR_SIGNALS_TO"
 JOB_ENV = "METR_SIGNALS_JOB"
 ATTACHMENT = "attachment://"
+
+
+def open_processor(address: str) -> Processor:
+    """The processor for an address, whose exporter keeps each Inspect type's required fields in `data`."""
+    return processors.open_processor(address, required_fields)
 
 
 def _now() -> datetime.datetime:
@@ -118,17 +130,24 @@ class SignalHooks(Hooks):
         on a person or an approver. The sample's time limit is clock time and is left to run.
         """
         with suspend_working_limit():
+            why = self._no_exporter or "signals have gone unwritten for too long"
+            # Logged from the sample, so the sample's own record shows that it was held.
+            logger.warning("held before a model call: %s", why)
             started = anyio.current_time()
             say_at = started + self.hold_log_seconds
             while not await self._all_written(say_at - anyio.current_time()):
                 # The answer can be an immediate no: there is no exporter for the address, or the
-                # processor has closed because its exporter broke. Nothing may go on then either.
-                # It is the same hold as for a destination that is down, until a person stops the run.
+                # processor has closed with signals lost. It is the same hold as for a destination
+                # that is down, until a person stops the run.
                 await anyio.sleep_until(say_at)
-                # Logged from the sample, so the sample's own record shows that it was held.
-                why = self._no_exporter or "the signals emitted so far are not written"
-                logger.warning("held before a model call for %.0f seconds: %s", say_at - started, why)
+                logger.warning("still held before a model call after %.0f seconds: %s", say_at - started, why)
                 say_at += self.hold_log_seconds
+
+    def _behind(self) -> bool:
+        """Whether a sample should stop before its next model call: nothing is awaited to find out."""
+        if self._no_exporter is not None:
+            return True
+        return self._processor is not None and self._processor.behind
 
     async def _all_written(self, timeout: float) -> bool:
         if self._no_exporter is not None:
@@ -183,10 +202,11 @@ class SignalHooks(Hooks):
 
     @override
     async def on_before_model_generate(self, data: BeforeModelGenerate) -> None:
-        # Inspect awaits this before every attempt at a generation, so here a sample stops while
-        # signals cannot be written. It does not await it for a provider-native compaction
-        # request (`Model.compact`), which is therefore not held.
-        await self._hold_until_written()
+        # Inspect awaits this before every attempt at a generation, so here a sample stops once
+        # signals have gone unwritten for too long. It does not await it for a provider-native
+        # compaction request (`Model.compact`), which is therefore not held.
+        if self._behind():
+            await self._hold_until_written()
 
     @override
     async def on_task_start(self, data: TaskStart) -> None:

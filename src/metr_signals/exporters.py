@@ -19,16 +19,23 @@ import datetime
 import hashlib
 import io
 import json
+import logging
 import re
 import uuid
-from collections.abc import AsyncIterator, Iterator, Sequence
+from collections.abc import AsyncIterator, Callable, Collection, Iterator, Sequence
 from pathlib import Path
 from typing import Protocol
 
 from metr_signals.signal import Signal
 
-# The size at which the event spec moves a signal's `data` to storage, so a directory holds what
-# the Signal Stream will carry.
+logger = logging.getLogger(__name__)
+
+# For a signal `type`, the fields of its `data` that stay in the signal when the rest is moved to
+# storage: the ones consumers filter on.
+RequiredFields = Callable[[str], Collection[str]]
+
+# The size at which a signal's `data` is moved to storage. A local directory has no limit of its
+# own; this one stands in for the Signal Stream's.
 DIRECTORY_MAX_SIGNAL_BYTES = 1_000_000
 # How an address that is not a path begins: a URL's scheme, of two letters or more.
 _SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]+:")
@@ -175,15 +182,20 @@ class Offload:
     """An exporter in front of another, for a destination that limits a signal's size.
 
     A signal whose JSON is longer than `max_signal_bytes` has its `data` stored in `payloads`
-    first, and goes on without it, with `dataref` and `datasha256` in its place. One that is
-    still longer than that, or has no `data` to move, is refused, and so is one that is not
-    JSON. Every other signal passes through as it is.
+    first. It goes on with `dataref` and `datasha256`, and of its `data` only the fields
+    `required` names for its `type`, so a consumer can still filter on them. If it is still too
+    long with those, it goes on with no `data` at all and a critical log line says so. One that
+    is too long even then, or has no `data` to move, is refused, and so is one that is not JSON.
+    Every other signal passes through as it is.
     """
 
-    def __init__(self, inner: Exporter, max_signal_bytes: int, payloads: PayloadStore) -> None:
+    def __init__(
+        self, inner: Exporter, max_signal_bytes: int, payloads: PayloadStore, required: RequiredFields | None = None
+    ) -> None:
         self.inner = inner
         self.max_signal_bytes = max_signal_bytes
         self.payloads = payloads
+        self.required = required
 
     def export(self, signals: Sequence[Signal]) -> list[Failure]:
         failures: list[Failure] = []
@@ -198,13 +210,24 @@ class Offload:
             lighter = signal
             if data_bytes is not None:
                 try:
-                    lighter = signal.without_data(self.payloads.store(data_bytes), data_bytes)
+                    pointer = self.payloads.store(data_bytes)
                 except OSError as error:
                     # Nothing after it goes either, so the destination gets signals in order.
                     reason = f"a payload could not be stored: {error}"
                     failures += [Failure(later, True, reason) for later in signals[position:]]
                     break
+                lighter = signal.without_data(pointer, data_bytes, self.required(signal.type) if self.required else ())
                 too_long = self._too_long(lighter)
+                if too_long and lighter.data is not None:
+                    logger.critical(
+                        "%s %s of %s is over %d bytes with only its required fields, and goes without them",
+                        signal.type,
+                        signal.sequence,
+                        signal.source,
+                        self.max_signal_bytes,
+                    )
+                    lighter = signal.without_data(pointer, data_bytes)
+                    too_long = self._too_long(lighter)
             if too_long:
                 failures.append(Failure(signal, False, f"over {self.max_signal_bytes} bytes without its data"))
                 continue
@@ -234,7 +257,7 @@ class DirectoryReader:
         """
         store = DirectoryPayloads(self.directory)
         for signal in self._lines():
-            if payloads and signal.dataref is not None and signal.data is None:
+            if payloads and signal.dataref is not None:
                 signal = signal.with_data(store.get(signal.dataref))
             yield signal
 
@@ -264,17 +287,18 @@ def directory_of(address: str | Path) -> str:
     return str(address).removeprefix("file://")
 
 
-def open_exporter(address: str) -> Exporter:
+def open_exporter(address: str, required: RequiredFields | None = None) -> Exporter:
     """The exporter for an address: what takes a signal of any size and gets it to that destination.
 
     A local directory now, as a path or a `file://` URL. The Signal Stream's address comes with
     the Signal Stream: an address with any other scheme (`s3://…`, `arn:…`), or an empty one, has
-    no exporter.
+    no exporter. `required` says which fields of `data` each `type` keeps when the rest is moved
+    to storage.
     """
     directory = directory_of(address)
     if not directory or _SCHEME.match(directory):
         raise NotImplementedError(f"no exporter for {address!r} yet: only a local directory")
-    return Offload(DirectoryExporter(directory), DIRECTORY_MAX_SIGNAL_BYTES, DirectoryPayloads(directory))
+    return Offload(DirectoryExporter(directory), DIRECTORY_MAX_SIGNAL_BYTES, DirectoryPayloads(directory), required)
 
 
 def read_signals(address: str | Path, payloads: bool = True) -> list[Signal]:

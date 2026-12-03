@@ -50,6 +50,31 @@ def test_data_over_the_limit_goes_to_storage_and_the_reader_puts_it_back(tmp_pat
 
     assert [signal.data for signal in read_signals(tmp_path)] == [small.data, big.data]
     assert [signal.data for signal in read_signals(tmp_path, payloads=False)] == [small.data, None]
+    # Read back whole, a signal is as it was before its `data` was moved.
+    assert read_signals(tmp_path) == [small, big]
+
+
+def test_a_signal_over_the_limit_keeps_the_fields_its_type_requires(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    numbered = Numbered()
+    (big,), (bigger,) = numbered(1, pad=3 * LIMIT), numbered(1, pad=3 * LIMIT)
+    bigger = bigger.model_copy(update={"type": "org.metr.test.bigger.v1"})
+    # For the second type, a required field is itself what makes the signal too long.
+    required = {big.type: ("n",), bigger.type: ("n", "pad")}
+    exporter = Offload(DirectoryExporter(tmp_path), LIMIT, DirectoryPayloads(tmp_path), required.__getitem__)
+    assert exporter.export([big, bigger]) == []
+    exporter.shutdown()
+
+    first, second = read_signals(tmp_path, payloads=False)
+    # What a consumer filters on is still there, with the pointer to the rest.
+    assert first.data == {"n": 0} and first.dataref is not None
+    # Too long even so: it goes without them, and that is logged as critical.
+    assert second.data is None and second.dataref is not None
+    assert [record.levelname for record in caplog.records] == ["CRITICAL"]
+    assert "with only its required fields" in caplog.text
+    # Either way the whole `data` comes back from storage.
+    assert read_signals(tmp_path) == [big, bigger]
 
 
 def test_offload_reports_failures_as_the_signals_it_was_given(tmp_path: Path) -> None:

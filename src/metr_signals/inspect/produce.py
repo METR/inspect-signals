@@ -56,9 +56,35 @@ _DATA_URI = re.compile(r"^data:[^,]*;base64,")
 # Signals about a sample that are not transcript events.
 NOT_EVENTS = {"message", "call_message", "sample_attempt_start", "sample_attempt_end", "sample_end"}
 
+# The fields of `data` a consumer filters on, which stay in a signal when the rest of its `data`
+# is moved to storage: for every transcript event, for two kinds of event besides, and for the
+# signals that are not events.
+_EVENT_FIELDS = ("event", "uuid", "pending", "timestamp", "span_id")
+_MORE_EVENT_FIELDS = {"model": ("model", "role"), "tool": ("function", "id")}
+_IDS = ("eval_set_id", "run_id", "eval_id")
+_OTHER_FIELDS = {
+    "message": ("index",),
+    "call_message": ("index",),
+    "task_start": _IDS,
+    "task_end": _IDS,
+    "sample_attempt_start": (*_IDS, "sample_id", "attempt"),
+    "sample_attempt_end": (*_IDS, "sample_id", "attempt", "will_retry"),
+    "sample_end": (*_IDS, "sample_id"),
+}
+
+
+def _name(type: str) -> str:
+    return type.removeprefix(TYPE_PREFIX).removesuffix(TYPE_VERSION)
+
 
 def name_of(signal: Signal) -> str:
-    return signal.type.removeprefix(TYPE_PREFIX).removesuffix(TYPE_VERSION)
+    return _name(signal.type)
+
+
+def required_fields(type: str) -> tuple[str, ...]:
+    """The fields of `data` that a signal of this `type` keeps when the rest is moved to storage."""
+    name = _name(type)
+    return _OTHER_FIELDS.get(name) or (*_EVENT_FIELDS, *_MORE_EVENT_FIELDS.get(name, ()))
 
 
 def jsonable_python(value: Any) -> Any:

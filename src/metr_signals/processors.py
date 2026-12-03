@@ -1,14 +1,15 @@
 """What a producer hands signals to. Nothing here imports Inspect.
 
     Processor   emit(signal) is called where the producer cannot wait
+                behind says whether a signal has gone unwritten for too long
                 force_flush() returns once every signal emitted before the call is written
                 shutdown()
 
-The interface is OpenTelemetry's. `BatchProcessor` is its batch processor, a queue and one
-worker thread between `emit` and an exporter, with one difference: it loses nothing it can
-still send. A signal whose export failed with a retriable failure stays in the queue and is
-exported again until it is written. OpenTelemetry's drops it, which for telemetry is right and
-for monitoring is a gap.
+The interface is OpenTelemetry's, with `behind` added. `BatchProcessor` is its batch processor,
+a queue and one worker thread between `emit` and an exporter, with one difference: it loses
+nothing it can still send. A signal whose export failed with a retriable failure stays in the
+queue and is exported again until it is written. OpenTelemetry's drops it, which for telemetry
+is right and for monitoring is a gap.
 
 The worker's lifecycle is a state machine, written out in `BatchProcessor`.
 """
@@ -25,7 +26,7 @@ from typing import Protocol
 
 import anyio
 
-from metr_signals.exporters import Exporter, Failure, open_exporter
+from metr_signals.exporters import Exporter, Failure, RequiredFields, open_exporter
 from metr_signals.signal import Signal
 
 logger = logging.getLogger(__name__)
@@ -34,6 +35,15 @@ logger = logging.getLogger(__name__)
 class Processor(Protocol):
     def emit(self, signal: Signal) -> None:
         """Take a signal. Called where the producer cannot wait, so it never waits on the destination."""
+        ...
+
+    @property
+    def behind(self) -> bool:
+        """Whether a signal has gone unwritten for longer than the processor tolerates.
+
+        A producer that must not run far ahead of its signals reads this before it goes on, and
+        while it is true waits on `force_flush`. Reading it waits on nothing.
+        """
         ...
 
     async def force_flush(self, timeout: float | None = None) -> bool:
@@ -80,13 +90,19 @@ class Draining:
 class Closed:
     """The end. The worker has closed the destination and stopped, unless it is inside a call to
     the exporter that did not return by a second after the deadline. `lost` signals were emitted
-    and never written: 0 unless the deadline passed, the exporter broke, or signals were emitted
-    after shutdown began."""
+    and never written: 0 unless the deadline passed or signals were emitted after shutdown began."""
 
     lost: int
 
 
 State = Ready | Retrying | Draining | Closed
+
+
+@dataclasses.dataclass(frozen=True)
+class _Queued:
+    number: int  # given by `emit`, lowest first: a signal exported again keeps its number
+    emitted_at: float
+    signal: Signal
 
 
 class BatchProcessor:
@@ -100,12 +116,12 @@ class BatchProcessor:
         state      event                                next state          the worker
         Ready      a signal is emitted                  Ready               exports the queue
         Ready      an export leaves retriable failures  Retrying            waits `retry_after` seconds
+                   (all of them, if the exporter raised)
         Retrying   `retry_at` comes                     Retrying or Ready   exports the queue again
         Ready,     shutdown(timeout), or the            Draining            exports what is queued,
         Retrying   interpreter exits                                        retrying as before
         Draining   the queue is empty                   Closed(lost)        closes the exporter, stops
         Draining   `deadline` passes                    Closed(lost)        the same
-        any        the exporter raises                  Closed(lost)        the same
         Draining,  shutdown again                       no change           (the first deadline stands; a
         Closed                                                              drain with none takes this one)
         Draining,  a signal is emitted                  no change           does not take it: it is lost,
@@ -113,6 +129,10 @@ class BatchProcessor:
 
     Every state leads to `Closed`, and `Closed` leads nowhere. `lost` counts every signal that
     was emitted and neither written nor refused: those left in the queue and those not taken.
+
+    `behind` is true once the oldest unwritten signal was emitted more than `tolerance` seconds
+    ago, whatever the state, and when signals have been lost. It is how a producer learns it
+    should stop and wait; in the ordinary case it costs the producer nothing.
 
     Signals reach the exporter in the order they were emitted, and one that failed goes again
     ahead of everything emitted after it. Order at the destination is then the exporter's to
@@ -122,15 +142,20 @@ class BatchProcessor:
     """
 
     def __init__(
-        self, exporter: Exporter, retry_after: float = 1.0, log_every: float = 60.0, exit_seconds: float = 5.0
+        self,
+        exporter: Exporter,
+        tolerance: float = 5.0,
+        retry_after: float = 1.0,
+        log_every: float = 60.0,
+        exit_seconds: float = 5.0,
     ) -> None:
         self.exporter = exporter
+        self.tolerance = tolerance
         self.retry_after = retry_after
         self.log_every = log_every
         self.exit_seconds = exit_seconds
         self._state: State = Ready()
-        # Each signal with the number `emit` gave it, lowest first: one exported again keeps its number.
-        self._queue: deque[tuple[int, Signal]] = deque()
+        self._queue: deque[_Queued] = deque()
         self._next = 0
         self._not_taken = 0  # emitted after shutdown began
         self._last_error = ""  # why the last export left signals unwritten, if it did
@@ -149,11 +174,22 @@ class BatchProcessor:
     def state(self) -> State:
         return self._state
 
+    @property
+    def behind(self) -> bool:
+        with self._changed:
+            match self._state:
+                case Closed(lost=lost):
+                    return lost > 0
+                case Ready() | Retrying() | Draining():
+                    if self._not_taken:
+                        return True
+                    return bool(self._queue) and time.monotonic() - self._queue[0].emitted_at > self.tolerance
+
     def emit(self, signal: Signal) -> None:
         with self._changed:
             match self._state:
                 case Ready() | Retrying():
-                    self._queue.append((self._next, signal))
+                    self._queue.append(_Queued(self._next, time.monotonic(), signal))
                     self._next += 1
                     self._changed.notify_all()
                 case Draining():
@@ -175,7 +211,7 @@ class BatchProcessor:
                     case Ready() | Retrying() | Draining():
                         if self._not_taken:
                             return False
-                        if not self._queue or self._queue[0][0] >= target:
+                        if not self._queue or self._queue[0].number >= target:
                             return True
             if deadline is not None and time.monotonic() >= deadline:
                 return False
@@ -229,13 +265,22 @@ class BatchProcessor:
         try:
             while (batch := self._next_batch()) is not None:
                 self._say()
-                failures = self.exporter.export([signal for _, signal in batch])
+                signals = [queued.signal for queued in batch]
+                try:
+                    failures = self.exporter.export(signals)
+                except Exception as error:
+                    # An exporter returns failures; one that raises has a bug. Whatever it raised,
+                    # its signals are kept and sent again, as when the destination is down: no
+                    # fault in an exporter may stop signals for the rest of a run.
+                    if isinstance(self._state, Ready):
+                        logger.error("the exporter raised; its signals are kept and sent again", exc_info=error)
+                    reason = f"the exporter raised {type(error).__name__}: {error}"
+                    failures = [Failure(signal, True, reason) for signal in signals]
                 self._exported(batch, failures)
                 self._say()
         finally:
-            # The drain is over, or the exporter raised (it may return failures, never raise).
-            # The destination is closed before the state says `Closed`, so a `shutdown` that has
-            # returned has nothing still to write.
+            # The drain is over. The destination is closed before the state says `Closed`, so a
+            # `shutdown` that has returned has nothing still to write.
             try:
                 self.exporter.shutdown()
             finally:
@@ -246,7 +291,7 @@ class BatchProcessor:
                 self._say()
                 atexit.unregister(self._at_exit)
 
-    def _next_batch(self) -> list[tuple[int, Signal]] | None:
+    def _next_batch(self) -> list[_Queued] | None:
         """Wait until there is something to export and it is time to. None when the worker is to stop."""
         with self._changed:
             while True:
@@ -276,7 +321,7 @@ class BatchProcessor:
                         return None
                 self._changed.wait(None if wake_at is None else max(0.0, wake_at - now))
 
-    def _exported(self, batch: list[tuple[int, Signal]], failures: list[Failure]) -> None:
+    def _exported(self, batch: list[_Queued], failures: list[Failure]) -> None:
         """Take what was written or refused out of the queue, and move to the next state."""
         again = {failure.signal.id: failure.reason for failure in failures if failure.retriable}
         refused = [failure for failure in failures if not failure.retriable]
@@ -286,7 +331,7 @@ class BatchProcessor:
             self._last_error = reason
             for _ in batch:
                 self._queue.popleft()
-            self._queue.extendleft(reversed([entry for entry in batch if entry[1].id in again]))
+            self._queue.extendleft(reversed([queued for queued in batch if queued.signal.id in again]))
             match self._state:
                 case Ready() if again:
                     self._state = Retrying(since=now, retry_at=now + self.retry_after, reason=reason)
@@ -339,6 +384,6 @@ class BatchProcessor:
             logger.log(level, message)
 
 
-def open_processor(address: str) -> Processor:
-    """The processor for an address."""
-    return BatchProcessor(open_exporter(address))
+def open_processor(address: str, required: RequiredFields | None = None) -> Processor:
+    """The processor for an address. `required` is passed to its exporter (see `open_exporter`)."""
+    return BatchProcessor(open_exporter(address, required))

@@ -28,7 +28,7 @@ import metr_signals.inspect._registry  # noqa: F401  registers the hook when the
 from metr_signals import BatchProcessor, Exporter, Failure, Signal, decode_data, exporters, read_signals
 from metr_signals.inspect import check_log, hook, log_from_signals, logs_from_signals, signals_from_log
 from metr_signals.inspect.compare import compare_meaning, compare_stored
-from metr_signals.inspect.produce import IMAGE_REMOVED, name_of
+from metr_signals.inspect.produce import IMAGE_REMOVED, name_of, required_fields
 from tests import tasks
 
 REPO = Path(__file__).parent.parent
@@ -154,11 +154,14 @@ def test_a_log_survives_signals_from_the_file_and_from_the_live_run(
 
     lines = [line for path in live.glob("*.jsonl") for line in path.read_bytes().splitlines()]
     if max_signal_bytes:
-        # No signal is over the limit. The ones that were are in the file without `data`, and
-        # everything above read them back with it.
+        # No signal is over the limit. The ones that were are in the file with only the fields
+        # their type requires, and everything above read them back whole.
         assert max(len(line) for line in lines) <= max_signal_bytes
         in_storage = [line for line in strict_lines(live) if "dataref" in line]
-        assert len(in_storage) > 50 and not any("data" in line for line in in_storage)
+        assert len(in_storage) > 50
+        for signal in read_signals(live, payloads=False):
+            if signal.dataref:
+                assert signal.data and set(signal.data) <= set(required_fields(signal.type))
         assert len(payloads) == len({line["datasha256"] for line in in_storage})
     else:
         assert not payloads and max(len(line) for line in lines) <= exporters.DIRECTORY_MAX_SIGNAL_BYTES
@@ -282,11 +285,13 @@ def test_a_run_on_trio(tmp_path: Path) -> None:
     assert {(sample.metadata or {})["async_backend"] for sample in read_eval_log(str(final)).samples or []} == {"trio"}
 
 
-def test_a_run_makes_no_model_call_while_its_signals_cannot_be_written(tmp_path: Path) -> None:
+def test_a_run_whose_signals_cannot_be_written_is_held_and_goes_on_when_they_can(tmp_path: Path) -> None:
     in_the_way = tmp_path / "in-the-way"
     in_the_way.write_text("")  # a file where the signals directory's parent should be
     live, log_dir, notes = in_the_way / "signals", tmp_path / "logs", tmp_path / "notes"
-    env = {**os.environ, "METR_SIGNALS_TO": str(live), "TEST_NOTES": str(notes)}
+    # No tolerance, so the hold comes at the first model call: this run is over in less than the
+    # five seconds a signal may ordinarily go unwritten.
+    env = {**os.environ, "METR_SIGNALS_TO": str(live), "TEST_NOTES": str(notes), "TEST_TOLERANCE_SECONDS": "0"}
 
     run = subprocess.Popen([sys.executable, "-m", "tests.run_small", str(log_dir)], cwd=REPO, env=env)
     try:
@@ -319,7 +324,7 @@ def test_a_run_makes_no_model_call_while_its_signals_cannot_be_written(tmp_path:
         pytest.param({"METR_SIGNALS_TO": "a-file-in-the-way/signals"}, id="a-directory-that-cannot-be-written"),
         # Nothing can be published, so nothing may go on either.
         pytest.param({"METR_SIGNALS_TO": "s3://no-exporter-for-this-yet/signals"}, id="an-address-with-no-exporter"),
-        # The processor closes at the first export, with the run still going.
+        # Every export raises, which is tried again for ever, as a destination that is down is.
         pytest.param({"METR_SIGNALS_TO": "anywhere", "TEST_EXPORTER_RAISES": "1"}, id="an-exporter-that-raises"),
     ],
 )
@@ -333,6 +338,7 @@ def test_a_held_run_can_be_stopped(tmp_path: Path, held_by: dict[str, str]) -> N
         "TEST_NOTES": str(notes),
         "TEST_SHUTDOWN_SECONDS": "2",
         "TEST_HOLD_LOG_SECONDS": "0.5",
+        "TEST_TOLERANCE_SECONDS": "0",
     }
 
     def cpu_seconds(pid: int) -> float:
@@ -408,20 +414,24 @@ def test_signals_that_cannot_be_written_from_the_middle_of_a_sample(
             emitted_at[signal.id] = time.monotonic()
             super().emit(signal)
 
-    OUTAGE, LIMIT = 4.0, 3
+    OUTAGE, LIMIT, TOLERANCE, TOOL = 4.0, 3, 1.0, 1.5
     destinations: list[DownForAWhile] = []
     emitted_at: dict[str, float] = {}
     written_at: dict[str, float] = {}
 
     def processor(address: str) -> BatchProcessor:
         destinations.append(DownForAWhile(exporters.open_exporter(address)))
-        return NotingWhenEmitted(destinations[-1], retry_after=0.1)
+        return NotingWhenEmitted(destinations[-1], tolerance=TOLERANCE, retry_after=0.1)
 
     monkeypatch.setattr(hook, "open_processor", processor)
     monkeypatch.setattr(hook.SignalHooks, "hold_log_seconds", 1.0)
     tasks.MODEL_CALLS.clear()
-    # The destination goes down in the middle of a sample, inside a tool call.
+    # The destination goes down in the middle of a sample, inside a tool call. The sample's next
+    # tool call takes longer than a signal may go unwritten, so by the sample's next model call
+    # the processor is behind.
     tasks.WHEN_ADD_IS_CALLED.append(lambda: destinations[0].go_down())
+    monkeypatch.setenv("TEST_SLOW_EVERY_SAMPLE", "1")
+    monkeypatch.setenv("TEST_SLOW_SECONDS", str(TOOL))
 
     # Each sample has a limit of three seconds, of working time or of clock time. The outage is four.
     logs = inspect_eval(
@@ -435,12 +445,12 @@ def test_signals_that_cannot_be_written_from_the_middle_of_a_sample(
     )
     assert logs[0].status == "success"
     (destination,) = destinations
-    # When a model was called, every signal emitted before the hook's wait for that call had been
-    # written. (A tenth of a second before the call is before that wait: the wait is the last
-    # thing Inspect does before it records the call and makes it.)
+    # When a model was called, no signal had been unwritten for longer than is tolerated. (The
+    # tenth of a second is for the time between the hook's look and the call itself.)
     for called in tasks.MODEL_CALLS:
-        unwritten = [id for id, at in emitted_at.items() if at < called - 0.1 and written_at[id] > called]
-        assert not unwritten, f"{len(unwritten)} signal(s) were unwritten when a model was called"
+        old = called - TOLERANCE - 0.1
+        unwritten = [id for id, at in emitted_at.items() if at < old and written_at[id] > called]
+        assert not unwritten, f"{len(unwritten)} signal(s) had been unwritten too long when a model was called"
     # Signals did go unwritten for most of the outage.
     assert max(written_at[id] - emitted_at[id] for id in emitted_at) > LIMIT - 1
 

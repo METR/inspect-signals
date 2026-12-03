@@ -45,8 +45,12 @@ def main() -> None:
     open_for_address = hook.open_processor
 
     def open_processor(address: str) -> Processor:
-        opened.append(BatchProcessor(Broken()) if "TEST_EXPORTER_RAISES" in os.environ else open_for_address(address))
-        return opened[-1]
+        processor = BatchProcessor(Broken()) if "TEST_EXPORTER_RAISES" in os.environ else open_for_address(address)
+        if "TEST_TOLERANCE_SECONDS" in os.environ and isinstance(processor, BatchProcessor):
+            # How long a signal may go unwritten before samples are held: five seconds unless a test says.
+            processor.tolerance = float(os.environ["TEST_TOLERANCE_SECONDS"])
+        opened.append(processor)
+        return processor
 
     hook.open_processor = open_processor
     checkpoints = sys.argv[2:] == ["checkpoints"]

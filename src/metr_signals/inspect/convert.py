@@ -48,8 +48,8 @@ def signals_from_log(path: str | Path, job: str | None = None) -> Iterator[Signa
 
 
 def _data(signal: Signal) -> dict[str, Any]:
-    if signal.data is None:
-        raise ValueError(f"signal {signal.id} has no data here (it was moved to storage)")
+    if signal.data is None or signal.dataref is not None:
+        raise ValueError(f"signal {signal.id} does not have its data here (it was moved to storage)")
     data: dict[str, Any] = decode_data(signal.data)
     return data
 
