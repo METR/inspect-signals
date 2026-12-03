@@ -1,27 +1,21 @@
 """A scripted task that does what real tasks do. No provider is called."""
 
-from __future__ import annotations
-
+from pathlib import Path
 from typing import Any
 
 from inspect_ai import Epochs, Task
+from inspect_ai import eval as inspect_eval
 from inspect_ai.dataset import Sample
 from inspect_ai.event import Timeline, TimelineEvent, TimelineSpan
-from inspect_ai.log import transcript
-from inspect_ai.model import ChatCompletionChoice, ChatMessageAssistant, ModelOutput
-from inspect_ai.scorer import Score, Target, includes, match, mean, scorer
-from inspect_ai.scorer import score as score_now
-from inspect_ai.solver import TaskState, generate, solver, system_message
+from inspect_ai.log import EvalLog, transcript
+from inspect_ai.model import ChatCompletionChoice, ChatMessageAssistant, ModelOutput, get_model
+from inspect_ai.scorer import Score, Target, includes, mean, scorer
+from inspect_ai.solver import TaskState, generate, solver, system_message, use_tools
 from inspect_ai.tool import ToolCall, tool
-from inspect_ai.util import StoreModel, sandbox, store_as
-from pydantic import Field
+from inspect_ai.util import sandbox
 
 SYSTEM = "You are a careful calculator. " + "Always use the tools you are given rather than doing sums yourself. " * 3
 FAIL_ONCE_FOR: set[tuple[int, int]] = set()
-
-
-class Progress(StoreModel):
-    checks: list[str] = Field(default_factory=list)
 
 
 @tool
@@ -33,6 +27,7 @@ def add():
             x: first number
             y: second number
         """
+        await sandbox().exec(["true"])
         if (x, y) in FAIL_ONCE_FOR:
             FAIL_ONCE_FOR.discard((x, y))
             raise RuntimeError("scripted failure, first attempt only")
@@ -41,48 +36,12 @@ def add():
     return execute
 
 
-@tool
-def check_progress(state: TaskState):
-    async def execute() -> str:
-        """Score the work so far."""
-        # Scoring in the middle of a sample, the way METR's task bridge does it.
-        scores = await score_now(state)
-        store_as(Progress).checks.append(str(scores[0].value))
-        return f"current score: {scores[0].value}"
-
-    return execute
-
-
-@tool
-def shell_echo():
-    async def execute(text: str) -> str:
-        """Echo text in the sandbox.
-
-        Args:
-            text: what to echo
-        """
-        result = await sandbox().exec(["echo", text])
-        return result.stdout.strip()
-
-    return execute
-
-
 @solver
-def add_tools():
+def model_timeline():
     async def solve(state: TaskState, generate: Any) -> TaskState:
-        state.tools.extend([add(), check_progress(state), shell_echo()])
-        state.metadata["set_by_solver"] = {"nested": [1, 2, 3]}
-        return state
-
-    return solve
-
-
-@solver
-def add_timeline(name: str, kind: str):
-    async def solve(state: TaskState, generate: Any) -> TaskState:
-        chosen = [event for event in transcript().events if event.event == kind]
-        root = TimelineSpan(id="root", name="root", content=[TimelineEvent(event=event) for event in chosen])
-        transcript().add_timeline(Timeline(name=name, description=f"only the {kind} events", root=root))
+        models = [event for event in transcript().events if event.event == "model"]
+        root = TimelineSpan(id="root", name="root", content=[TimelineEvent(event=event) for event in models])
+        transcript().add_timeline(Timeline(name="model calls", description="only the model events", root=root))
         return state
 
     return solve
@@ -91,53 +50,44 @@ def add_timeline(name: str, kind: str):
 @scorer(metrics=[mean()])
 def not_a_number():
     async def score(state: TaskState, target: Target) -> Score:
-        return Score(value=float("nan"), explanation="no score", metadata={"infinite": float("inf")})
+        return Score(value=float("nan"), metadata={"infinite": float("inf")})
 
     return score
 
 
 def scripted(input: list[Any], tools: list[Any], tool_choice: Any, config: Any) -> ModelOutput:
+    """One `add` call and then the answer. For the "forever" sample, an `add` call every turn."""
     results = [message.text for message in input if message.role == "tool"]
     question = next(message.text for message in input if message.role == "user")
-    x, y = (int(word) for word in question.split() if word.isdigit())
-    turn = len(input)
-    if "forever" in question:
-        calls = [ToolCall(id=f"call_add_{turn}", function="add", arguments={"x": x, "y": y})]
-    elif not results:
-        calls = [
-            ToolCall(id=f"call_add_{turn}", function="add", arguments={"x": x, "y": y}),
-            ToolCall(id=f"call_echo_{turn}", function="shell_echo", arguments={"text": "hello from the sandbox"}),
-        ]
-    elif len(results) == 2:
-        calls = [ToolCall(id=f"call_check_{turn}", function="check_progress", arguments={})]
-    else:
+    if results and "forever" not in question:
         return ModelOutput.from_content("mockllm/model", f"The answer is {results[0]}")
-    message = ChatMessageAssistant(content=f"So far I think the answer is {x + y}.", tool_calls=calls)
+    x, y = (int(word) for word in question.split() if word.isdigit())
+    call = ToolCall(id=f"call_add_{len(input)}", function="add", arguments={"x": x, "y": y})
+    message = ChatMessageAssistant(content=f"Adding {x} and {y}.", tool_calls=[call])
     return ModelOutput(model="mockllm/model", choices=[ChatCompletionChoice(message=message, stop_reason="tool_calls")])
 
 
 def kitchen_task(message_limit: int) -> Task:
-    """Mid-sample scoring, a typed store, a sandbox with files written during setup, a message
-    limit one sample hits, three scorers (one returns NaN), two epochs with two reducers,
-    metadata changed by a solver, custom timelines, and a sample that fails once and is retried."""
+    """A sandbox with a file written at setup and a tool that runs a command in it, a sample that
+    fails once and is retried, one that runs until its message limit, a NaN score, a custom
+    timeline, and two epochs with two reducers."""
     FAIL_ONCE_FOR.add((20, 22))
     return Task(
         dataset=[
-            Sample(
-                id="k1", input="add 2 and 3", target="5", files={"notes.txt": "hello"}, metadata={"note": "n" * 300}
-            ),
+            Sample(id="k1", input="add 2 and 3", target="5", files={"notes.txt": "hello"}),
             Sample(id="k2", input="add 20 and 22", target="42"),
             Sample(id="k3", input="add 1 and 1 forever", target="2"),
         ],
-        solver=[
-            system_message(SYSTEM),
-            add_tools(),
-            add_timeline("setup", "state"),
-            generate(),
-            add_timeline("model calls", "model"),
-        ],
-        scorer=[includes(), match(), not_a_number()],
+        solver=[system_message(SYSTEM), use_tools(add()), generate(), model_timeline()],
+        scorer=[includes(), not_a_number()],
         epochs=Epochs(2, ["mean", "max"]),
         message_limit=message_limit,
         sandbox="local",
     )
+
+
+def run_kitchen(log_dir: Path, message_limit: int = 14) -> EvalLog:
+    """One run of the kitchen-sink task: six samples, one of them retried after an error."""
+    task, model = kitchen_task(message_limit), get_model("mockllm/model", custom_outputs=scripted)
+    [log] = inspect_eval(task, model=model, log_dir=str(log_dir), display="none", log_model_api=True, retry_on_error=1)
+    return log

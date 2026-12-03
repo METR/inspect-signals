@@ -1,10 +1,8 @@
-"""Compare two Inspect logs: what they mean when read, and what is stored inside the files."""
+"""Compare two Inspect logs as Inspect reads them."""
 
 from __future__ import annotations
 
-import json
 import math
-import zipfile
 from collections import Counter
 from pathlib import Path
 from typing import Any, TypedDict
@@ -22,13 +20,6 @@ class Differing(TypedDict):
     count: int
     original: str
     rebuilt: str
-
-
-class StoredDifferences(TypedDict):
-    only_in_original: list[str]
-    only_in_rebuilt: list[str]
-    identical_members: int
-    members_that_differ: dict[str, dict[str, Differing]]
 
 
 def differences(a: Any, b: Any, path: str = "") -> list[tuple[str, Any, Any]]:
@@ -65,29 +56,3 @@ def _as_read(path: Path) -> dict[str, Any]:
 def compare_meaning(original: Path, rebuilt: Path) -> dict[str, Differing]:
     """Where the two logs differ as Inspect reads them: samples matched by id and epoch, events by position."""
     return _summary(differences(_as_read(original), _as_read(rebuilt)))
-
-
-def _by_sample(value: Any) -> Any:
-    """A list of sample summaries keyed by sample id and epoch, because Inspect's own read and write reorders it."""
-    if isinstance(value, list) and value and all(isinstance(v, dict) and "id" in v and "epoch" in v for v in value):
-        return {f"{v['id']}/{v['epoch']}": v for v in value}
-    return value
-
-
-def compare_stored(original: Path, rebuilt: Path) -> StoredDifferences:
-    """Where the JSON files inside the two logs differ, member by member."""
-    with zipfile.ZipFile(original) as za, zipfile.ZipFile(rebuilt) as zb:
-        names_a, names_b = set(za.namelist()), set(zb.namelist())
-        report = StoredDifferences(
-            only_in_original=sorted(names_a - names_b),
-            only_in_rebuilt=sorted(names_b - names_a),
-            identical_members=0,
-            members_that_differ={},
-        )
-        for name in sorted(names_a & names_b):
-            a, b = _by_sample(json.loads(za.read(name))), _by_sample(json.loads(zb.read(name)))
-            if a == b:
-                report["identical_members"] += 1
-            else:
-                report["members_that_differ"][name] = _summary(differences(a, b))
-    return report
