@@ -1,4 +1,4 @@
-"""Signals: the type, and where they go. Importing this does not import Inspect."""
+"""Signals: the type, and where they go."""
 
 from metr_signals.signal import Producer, Signal, decode_data, encode_data
 
