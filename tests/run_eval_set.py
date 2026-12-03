@@ -1,6 +1,10 @@
-"""`METR_SIGNALS_TO=<directory> python -m tests.run_small <log-dir>`: the kitchen-sink task through
-eval_set(), one sample at a time, on top of what an earlier run left. For `just demo` and for a test to
-kill. Exits 1 unless a log rebuilt from the directory's signals is the log Inspect wrote."""
+"""Run the kitchen-sink task through `eval_set()` with the hook on, then rebuild its log from the signals.
+
+    METR_SIGNALS_TO=<directory> python -m tests.run_eval_set <log-dir>
+
+`just demo` runs it. A test kills it and runs it again on the same log directory. It exits 1
+unless the rebuilt log equals the log Inspect wrote.
+"""
 
 import os
 import sys
@@ -23,5 +27,5 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as scratch:
         write_eval_log(log_from_signals(read_signals(os.environ["METR_SIGNALS_TO"])), f"{scratch}/rebuilt.eval")
         differing = compare_meaning(Path(logs[0].location), Path(scratch, "rebuilt.eval"))
-    print(f"A log rebuilt from the signals alone differs from Inspect's in {len(differing)} places: {list(differing)}")
+    print(f"The log rebuilt from the signals differs from Inspect's log in {len(differing)} paths: {list(differing)}")
     sys.exit(0 if success and not differing else 1)

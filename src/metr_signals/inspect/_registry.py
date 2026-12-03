@@ -1,12 +1,11 @@
-"""Imported by Inspect through the `inspect_ai` entry point; registers the hook.
+"""Register the hook. Inspect imports this module through the `inspect_ai` entry point.
 
-Inspect prefixes a hook's registry name with its package, so this one is `metr_signals/signals`.
-To make an eval fail at startup when the hook is missing, set
-INSPECT_REQUIRED_HOOKS="metr_signals/signals".
+Inspect prefixes a hook's name with its package, so the hook is `metr_signals/signals`. Set
+INSPECT_REQUIRED_HOOKS="metr_signals/signals" to make an eval fail at startup if the hook is missing.
 """
 
 from inspect_ai.hooks import hooks
 
 from metr_signals.inspect.hook import SignalHooks
 
-hooks(name="signals", description="Writes Inspect's events as signals (on when METR_SIGNALS_TO is set).")(SignalHooks)
+hooks(name="signals", description="Write Inspect's events as signals when METR_SIGNALS_TO is set.")(SignalHooks)

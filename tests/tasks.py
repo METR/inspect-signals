@@ -1,8 +1,7 @@
-"""A scripted task that does what real tasks do. No provider is called."""
+"""The scripted task the tests run."""
 
 import os
 from pathlib import Path
-from typing import Any
 
 import anyio
 from inspect_ai import Epochs, Task
@@ -10,10 +9,17 @@ from inspect_ai import eval as inspect_eval
 from inspect_ai.dataset import Sample
 from inspect_ai.event import Timeline, TimelineEvent, TimelineSpan
 from inspect_ai.log import EvalLog, transcript
-from inspect_ai.model import ChatCompletionChoice, ChatMessageAssistant, ModelOutput, get_model
+from inspect_ai.model import (
+    ChatCompletionChoice,
+    ChatMessage,
+    ChatMessageAssistant,
+    GenerateConfig,
+    ModelOutput,
+    get_model,
+)
 from inspect_ai.scorer import Score, Target, includes, mean, scorer
-from inspect_ai.solver import TaskState, generate, solver, system_message, use_tools
-from inspect_ai.tool import ToolCall, tool
+from inspect_ai.solver import Generate, TaskState, generate, solver, system_message, use_tools
+from inspect_ai.tool import ToolCall, ToolChoice, ToolInfo, tool
 from inspect_ai.util import sandbox
 
 SYSTEM = "You are a careful calculator. " + "Always use the tools you are given rather than doing sums yourself. " * 3
@@ -31,7 +37,7 @@ def add():
         """
         await sandbox().exec(["true"])
         if x == 20:
-            # Sample k2 only, so its tool call can be watched, or the run killed, while it is in progress.
+            # Slow the tool call of sample k2, so the demo shows it in progress and a test can kill the run during it.
             await anyio.sleep(float(os.environ.get("TEST_SLOW_SECONDS", "0")))
         if (x, y) in FAIL_ONCE_FOR:
             FAIL_ONCE_FOR.discard((x, y))
@@ -43,7 +49,7 @@ def add():
 
 @solver
 def model_timeline():
-    async def solve(state: TaskState, generate: Any) -> TaskState:
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
         models = [event for event in transcript().events if event.event == "model"]
         root = TimelineSpan(id="root", name="root", content=[TimelineEvent(event=event) for event in models])
         transcript().add_timeline(Timeline(name="model calls", description="only the model events", root=root))
@@ -60,8 +66,10 @@ def not_a_number():
     return score
 
 
-def scripted(input: list[Any], tools: list[Any], tool_choice: Any, config: Any) -> ModelOutput:
-    """One `add` call and then the answer. For the "forever" sample, an `add` call every turn."""
+def scripted(
+    input: list[ChatMessage], tools: list[ToolInfo], tool_choice: ToolChoice, config: GenerateConfig
+) -> ModelOutput:
+    """Return one `add` call, then the answer. For the "forever" sample, return an `add` call every turn."""
     results = [message.text for message in input if message.role == "tool"]
     question = next(message.text for message in input if message.role == "user")
     if results and "forever" not in question:
@@ -73,9 +81,12 @@ def scripted(input: list[Any], tools: list[Any], tool_choice: Any, config: Any) 
 
 
 def kitchen_task(message_limit: int) -> Task:
-    """A sandbox with a file written at setup and a tool that runs a command in it, a sample that
-    fails once and is retried, one that runs until its message limit, a NaN score, a custom
-    timeline, and two epochs with two reducers."""
+    """Return the kitchen-sink task.
+
+    It has a sandbox with a file written at setup, a tool that runs a command in the sandbox, a
+    sample that fails once and is retried, a sample that runs until its message limit, a NaN score,
+    a custom timeline, and two epochs with two reducers.
+    """
     FAIL_ONCE_FOR.add((20, 22))
     return Task(
         dataset=[
@@ -92,7 +103,7 @@ def kitchen_task(message_limit: int) -> Task:
 
 
 def run_kitchen(log_dir: Path, message_limit: int = 14) -> EvalLog:
-    """One run of the kitchen-sink task: six samples, one of them retried after an error."""
+    """Run the kitchen-sink task once: six samples, one of them retried after an error."""
     task, model = kitchen_task(message_limit), get_model("mockllm/model", custom_outputs=scripted)
     [log] = inspect_eval(task, model=model, log_dir=str(log_dir), display="none", log_model_api=True, retry_on_error=1)
     return log

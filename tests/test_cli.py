@@ -1,5 +1,3 @@
-"""The `metr-signals` command, run as a user runs it."""
-
 import json
 import subprocess
 import sys
@@ -9,7 +7,7 @@ from inspect_ai.log import read_eval_log, write_eval_log
 
 
 def test_check_passes_a_log_and_fails_one_it_cannot_convert(kitchen_log: Path, tmp_path: Path) -> None:
-    # A log from before Inspect gave events ids (or had timelines, which name events by id).
+    # An old log: its events have no ids. Timelines refer to events by id, so remove them too.
     old = read_eval_log(str(kitchen_log))
     for sample in old.samples or []:
         sample.timelines = None
