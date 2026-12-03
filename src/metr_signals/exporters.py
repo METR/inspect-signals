@@ -2,13 +2,13 @@
 
     Exporter       export(signals) blocks until the destination has answered, and returns a
                    Failure for each signal the destination does not have
-    PayloadStore   store() and get() for bodies too big for a destination
-    Offload        an exporter in front of another: moves the body of a signal over a size
+    PayloadStore   store() and get() for `data` too big for a destination
+    Offload        an exporter in front of another: moves the `data` of a signal over a size
                    limit to a PayloadStore
 
 The names and the split from processors (processors.py) are OpenTelemetry's. This module ships
 them for a local directory: `DirectoryExporter`, `DirectoryPayloads` and `DirectoryReader`.
-Exporters for S3 and EventBridge come with the bus.
+Exporters for S3 and EventBridge come with the Signal Stream.
 """
 
 from __future__ import annotations
@@ -27,7 +27,8 @@ from typing import Protocol
 
 from metr_signals.signal import Signal
 
-# The size at which the event spec moves a body to storage, so a directory holds what a bus will carry.
+# The size at which the event spec moves a signal's `data` to storage, so a directory holds what
+# the Signal Stream will carry.
 DIRECTORY_MAX_SIGNAL_BYTES = 1_000_000
 # How an address that is not a path begins: a URL's scheme, of two letters or more.
 _SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]+:")
@@ -138,13 +139,13 @@ class DirectoryExporter:
 
 
 class DirectoryPayloads:
-    """Payloads as files in `<directory>/bodies`, each named by the SHA-256 of its bytes.
+    """Payloads as files in `<directory>/data`, each named by the SHA-256 of its bytes.
 
-    A payload's pointer is its path from the directory, `bodies/<sha256>.json`, so a directory
+    A payload's pointer is its path from the directory, `data/<sha256>.json`, so a directory
     of signals can be moved or copied whole.
     """
 
-    FOLDER = "bodies"
+    FOLDER = "data"
 
     def __init__(self, directory: str | Path) -> None:
         self.directory = Path(directory)
@@ -153,7 +154,7 @@ class DirectoryPayloads:
         path = self.directory / self.FOLDER / f"{hashlib.sha256(payload).hexdigest()}.json"
         if not path.exists():
             path.parent.mkdir(parents=True, exist_ok=True)
-            # Written under another name and then renamed, so a reader never finds half a payload.
+            # Written under another name and then renamed, so a consumer never finds half a payload.
             partial = path.with_name(f"{path.name}.{uuid.uuid4().hex[:8]}.partial")
             try:
                 partial.write_bytes(payload)
@@ -173,8 +174,8 @@ class DirectoryPayloads:
 class Offload:
     """An exporter in front of another, for a destination that limits a signal's size.
 
-    A signal whose JSON is longer than `max_signal_bytes` has its body stored in `payloads`
-    first, and goes on without `data`, with `dataref` and `datasha256` in its place. Every other
+    A signal whose JSON is longer than `max_signal_bytes` has its `data` stored in `payloads`
+    first, and goes on without it, with `dataref` and `datasha256` in its place. Every other
     signal passes through as it is.
     """
 
@@ -188,20 +189,20 @@ class Offload:
         out: list[Signal] = []
         for position, signal in enumerate(signals):
             if signal.data is not None and self._too_long(signal):
-                body = signal.body_bytes()
+                data_bytes = signal.data_bytes()
                 try:
-                    lighter = signal.without_body(self.payloads.store(body), body)
+                    lighter = signal.without_data(self.payloads.store(data_bytes), data_bytes)
                 except OSError as error:
                     # Nothing after it goes either, so the destination gets signals in order.
                     reason = f"a payload could not be stored: {error}"
                     failures += [Failure(later, True, reason) for later in signals[position:]]
                     break
                 if self._too_long(lighter):
-                    failures.append(Failure(signal, False, f"over {self.max_signal_bytes} bytes without its body"))
+                    failures.append(Failure(signal, False, f"over {self.max_signal_bytes} bytes without its data"))
                     continue
                 signal = lighter
             out.append(signal)
-        # In terms of the signals this exporter was given, which still have their bodies.
+        # In terms of the signals this exporter was given, which still have their `data`.
         given = {signal.id: signal for signal in signals}
         failures += [
             dataclasses.replace(failure, signal=given[failure.signal.id]) for failure in self.inner.export(out)
@@ -225,12 +226,12 @@ class DirectoryReader:
     def signals(self, payloads: bool = True) -> Iterator[Signal]:
         """The directory's signals in the order they were written.
 
-        A signal whose body was moved to storage comes back with it, unless `payloads` is false.
+        A signal whose `data` was moved to storage comes back with it, unless `payloads` is false.
         """
         store = DirectoryPayloads(self.directory)
         for signal in self._lines():
             if payloads and signal.dataref is not None and signal.data is None:
-                signal = signal.with_body(store.get(signal.dataref))
+                signal = signal.with_data(store.get(signal.dataref))
             yield signal
 
     def _lines(self) -> Iterator[Signal]:
@@ -255,8 +256,9 @@ class DirectoryReader:
 def open_exporter(address: str) -> Exporter:
     """The exporter for an address: what takes a signal of any size and gets it to that destination.
 
-    A local directory now, as a path or a `file://` URL. A bus's address comes with the bus: an
-    address with any other scheme (`s3://…`, `arn:…`), or an empty one, has no exporter.
+    A local directory now, as a path or a `file://` URL. The Signal Stream's address comes with
+    the Signal Stream: an address with any other scheme (`s3://…`, `arn:…`), or an empty one, has
+    no exporter.
     """
     directory = address.removeprefix("file://")
     if not directory or _SCHEME.match(directory):
@@ -265,5 +267,5 @@ def open_exporter(address: str) -> Exporter:
 
 
 def read_signals(address: str | Path, payloads: bool = True) -> list[Signal]:
-    """A local directory's signals, in the order they were written, bodies put back unless `payloads` is false."""
+    """A local directory's signals, in the order they were written, `data` put back unless `payloads` is false."""
     return list(DirectoryReader(str(address).removeprefix("file://")).signals(payloads))

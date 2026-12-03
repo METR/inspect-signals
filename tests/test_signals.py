@@ -77,8 +77,8 @@ def no_gaps(directory: Path) -> None:
         pytest.param(False, 14, None, id="plain"),
         # Hawk's runner setting, with one sample longer than the 100 events Inspect then keeps in memory.
         pytest.param(True, 400, None, id="bounded-long-sample"),
-        # A destination limit small enough that most bodies have to go to storage.
-        pytest.param(False, 14, 1500, id="bodies-in-storage"),
+        # A destination limit small enough that most signals' `data` has to go to storage.
+        pytest.param(False, 14, 1500, id="data-in-storage"),
     ],
 )
 def test_a_log_survives_signals_from_the_file_and_from_the_live_run(
@@ -124,7 +124,7 @@ def test_a_log_survives_signals_from_the_file_and_from_the_live_run(
     no_gaps(live)
     assert {s.source.split("/")[1] for s in signals} == {"inspect"}
     assert len(list(live.glob("*.jsonl"))) == 1, "one writer, so one file, for the whole run"
-    assert {s.dataclassification for s in signals} == {"internal"} and not any(s.job for s in signals)
+    assert {s.compartment for s in signals} == {"default"} and not any(s.job for s in signals)
     assert compare_meaning(original, rebuilt_from(live, tmp_path)) == {}
 
     # An event is written when it is recorded and again when it completes: a tool call's first
@@ -137,10 +137,10 @@ def test_a_log_survives_signals_from_the_file_and_from_the_live_run(
     assert started < ran < finished
 
     # The task's NaN score and infinite metadata are in the files as JSON, in a signal's line or in
-    # a body that was moved to storage.
-    bodies = [json.loads(path.read_bytes(), parse_constant=not_json) for path in live.glob("bodies/*.json")]
+    # `data` that was moved to storage.
+    payloads = [json.loads(path.read_bytes(), parse_constant=not_json) for path in live.glob("data/*.json")]
     assert any(
-        '"$numberDouble":"NaN"' in json.dumps(each, separators=(",", ":")) for each in strict_lines(live) + bodies
+        '"$numberDouble":"NaN"' in json.dumps(each, separators=(",", ":")) for each in strict_lines(live) + payloads
     )
 
     lines = [line for path in live.glob("*.jsonl") for line in path.read_bytes().splitlines()]
@@ -150,9 +150,9 @@ def test_a_log_survives_signals_from_the_file_and_from_the_live_run(
         assert max(len(line) for line in lines) <= max_signal_bytes
         in_storage = [line for line in strict_lines(live) if "dataref" in line]
         assert len(in_storage) > 50 and not any("data" in line for line in in_storage)
-        assert len(bodies) == len({line["datasha256"] for line in in_storage})
+        assert len(payloads) == len({line["datasha256"] for line in in_storage})
     else:
-        assert not bodies and max(len(line) for line in lines) <= exporters.DIRECTORY_MAX_SIGNAL_BYTES
+        assert not payloads and max(len(line) for line in lines) <= exporters.DIRECTORY_MAX_SIGNAL_BYTES
 
 
 def test_a_task_retried_by_eval_set(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -551,7 +551,7 @@ def test_samples_that_go_the_ways_a_real_run_can(
     assert "half an emoji: \\ud83d" in written
 
 
-def test_signals_under_a_hawk_job_have_the_keys_the_bus_will_check(
+def test_signals_under_a_hawk_job_have_the_attributes_the_signal_stream_will_check(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     live = tmp_path / "signals"
@@ -569,8 +569,8 @@ def test_signals_under_a_hawk_job_have_the_keys_the_bus_will_check(
     lines = strict_lines(live)
     assert lines
     for line in lines:
-        # What a runner's credential is held to (the IAM condition checked on a real bus).
-        assert line["job"] == "job-a" and line["dataclassification"] == "restricted"
+        # What a runner's credential is held to (the IAM condition checked on the real Signal Stream).
+        assert line["job"] == "job-a" and line["compartment"] == "default"
         assert str(line["type"]).startswith("org.metr.inspect.") and str(line["type"]).endswith(".v1")
         assert str(line["source"]).startswith("/runner/job-a/")
         # EventBridge takes `source` as the group id, which it limits to 128 characters.

@@ -2,7 +2,7 @@
 
 Makes an Inspect run publish a signal for everything Inspect records, to files for now, and converts any `.eval` log to signals and back with nothing lost.
 
-A signal is a CloudEvents 1.0 event. Its keys are defined in METR's [event spec](https://docs.google.com/document/d/1vBdi5TeEicJO2NdFirj_nPfSA5ME8WIBJi8RZinN8Dk/edit); what this package delivers is in [Inspect writes signals to files](https://docs.google.com/document/d/1H7o8T8VhAVExh0txhJzyekRH5cA-A68g3Au24qmdkWU/edit).
+A signal is a CloudEvents 1.0 event. Its attributes are defined in METR's [event spec](https://docs.google.com/document/d/1vBdi5TeEicJO2NdFirj_nPfSA5ME8WIBJi8RZinN8Dk/edit); what this package delivers is in [Inspect writes signals to files](https://docs.google.com/document/d/1H7o8T8VhAVExh0txhJzyekRH5cA-A68g3Au24qmdkWU/edit).
 
 **This branch is a prototype.** It runs against a local checkout of Inspect that has two changes of ours (see [The Inspect it runs on](#the-inspect-it-runs-on)), so it runs on `panda-dev` and nowhere else yet.
 
@@ -42,9 +42,9 @@ A model call is three signals because Inspect reports a finished call twice: onc
 
 | File | What |
 |---|---|
-| `signal.py` | The `Signal` type, the JSON form (`NaN` and the infinities as `{"$numberDouble": "NaN"}`), and `Publisher`, which stamps and numbers one publisher's signals. Knows nothing of Inspect. |
-| `exporters.py` | Destinations: the `Exporter` interface, the exporter and reader for a local directory, and `Offload`, which moves a body over a size limit to a `PayloadStore`. Knows nothing of Inspect. |
-| `processors.py` | What a publisher hands signals to: the `Processor` interface and `BatchProcessor`, a queue and a worker thread whose lifecycle is a written-out state machine. Knows nothing of Inspect. |
+| `signal.py` | The `Signal` type, the JSON form (`NaN` and the infinities as `{"$numberDouble": "NaN"}`), and `Producer`, which stamps and numbers one producer's signals. Knows nothing of Inspect. |
+| `exporters.py` | Destinations: the `Exporter` interface, the exporter and reader for a local directory, and `Offload`, which moves a signal's `data` over a size limit to a `PayloadStore`. Knows nothing of Inspect. |
+| `processors.py` | What a producer hands signals to: the `Processor` interface and `BatchProcessor`, a queue and a worker thread whose lifecycle is a written-out state machine. Knows nothing of Inspect. |
 | `inspect/produce.py` | The one place an Inspect object becomes a signal. The hook and the converter both build signals here. |
 | `inspect/hook.py` | The Inspect hook. Subscribes to each sample's transcript and emits a signal when an event is recorded and again when it completes. Holds a sample at its next model call while signals cannot be written. |
 | `inspect/convert.py` | `signals_from_log(path)` and `log_from_signals(signals)`. |
@@ -58,17 +58,18 @@ A model call is three signals because Inspect reports a finished call twice: onc
 | Variable | What |
 |---|---|
 | `METR_SIGNALS_TO` | Where signals go: a local directory. The hook is off without it. |
-| `METR_SIGNALS_JOB` | The Hawk job the run belongs to. With it every `source` starts `/runner/<job>/`, and signals carry `job` and `dataclassification: restricted`. Without it `source` starts `/inspect/` and signals are `internal`. |
+| `METR_SIGNALS_JOB` | The Hawk job the run belongs to. With it every `source` starts `/runner/<job>/`, and signals carry `job`. Without it `source` starts `/inspect/` and signals carry no `job`. |
 | `INSPECT_REQUIRED_HOOKS=metr_signals/signals` | Inspect's own setting: the eval fails at startup if the hook is missing. |
 
-A directory holds JSON Lines files, one file per run, one signal per line of at most 1 MB. A signal that would be longer has its body in `bodies/<sha256>.json` and carries `dataref` and `datasha256` instead of `data`; reading the directory puts the body back. When the eval's `log_images` is off, Inspect keeps images out of its log and the hook keeps them out of signals.
+A directory holds JSON Lines files, one file per run, one signal per line of at most 1 MB. A signal that would be longer has its `data` in `data/<sha256>.json` and carries `dataref` and `datasha256` in its place; reading the directory puts the `data` back. When the eval's `log_images` is off, Inspect keeps images out of its log and the hook keeps them out of signals.
 
-## How Inspect fills the spec's keys
+## How Inspect fills the spec's attributes
 
-| Key | Value |
+| Attribute | Value |
 |---|---|
 | `source` | `/runner/<job>/<run id>/sample/<sample uuid>` or `…/task/<task id>` under a Hawk job; `/inspect/<run id>/…` without one; `/log/<eval id>/…` for a finished log being converted. |
 | `type` | `org.metr.inspect.<name>.v1` |
+| `compartment` | `default` |
 | `dataschema` | `urn:metr:inspect:<Inspect version>` |
 | `subject` | `sample/<sample uuid>` or `task/<task id>` |
 | `originid` | Inspect's uuid for the event. An event still in progress and the same event completed are two signals with one `originid`. |
@@ -122,8 +123,8 @@ class Failure:
     reason: str
 
 
-class Processor(Protocol):  # what a publisher hands signals to
-    def emit(self, signal: Signal) -> None: ...  # called where the publisher cannot wait
+class Processor(Protocol):  # what a producer hands signals to
+    def emit(self, signal: Signal) -> None: ...  # called where the producer cannot wait
     async def force_flush(self, timeout: float | None = None) -> bool: ...  # True once all are written
     async def shutdown(self, timeout: float | None = None) -> bool: ...  # True if nothing was lost
 
@@ -141,7 +142,7 @@ For a local directory the hook builds `BatchProcessor(Offload(DirectoryExporter,
 
 One difference from OpenTelemetry's batch processor: this one keeps a signal whose failure is retriable and exports it again every second, ahead of everything emitted after it, until it is written. OpenTelemetry's drops it. A signal the destination refuses is logged and dropped.
 
-Signals reach the exporter in the order they were emitted. Order at the destination is then the exporter's to keep. The directory's exporter fails a signal only together with every signal after it in the batch, so a stream is written in order. A destination that can fail one signal of a batch and take the ones after it (EventBridge answers for each entry) has them out of order, and its reader orders a stream by `sequence`.
+Signals reach the exporter in the order they were emitted. Order at the destination is then the exporter's to keep. The directory's exporter fails a signal only together with every signal after it in the batch, so a stream is written in order. A destination that can fail one signal of a batch and take the ones after it (EventBridge answers for each entry) has them out of order, and its consumer orders a stream by `sequence`.
 
 ### The processor's lifecycle
 
@@ -214,7 +215,7 @@ Each test in `tests/test_signals.py` runs a scripted eval (no provider is called
 
 | Test | What it covers |
 |---|---|
-| Kitchen-sink task, three times | Mid-sample scoring, a sandbox, a typed store, a sample that fails and is retried, a `NaN` score, custom timelines, two epochs. The second time with Hawk's `INSPECT_TRANSCRIPT_BOUNDED=true` and a sample longer than the 100 events Inspect then keeps in memory. The third time with a size limit of 1,500 bytes, so most bodies go to storage and come back. Also the file round trip, and that a tool call's first signal comes before the sandbox command the tool ran. |
+| Kitchen-sink task, three times | Mid-sample scoring, a sandbox, a typed store, a sample that fails and is retried, a `NaN` score, custom timelines, two epochs. The second time with Hawk's `INSPECT_TRANSCRIPT_BOUNDED=true` and a sample longer than the 100 events Inspect then keeps in memory. The third time with a size limit of 1,500 bytes, so most signals' `data` goes to storage and comes back. Also the file round trip, and that a tool call's first signal comes before the sandbox command the tool ran. |
 | A task retried by `eval_set()` | The second attempt runs only the failed sample. |
 | A run killed and started again | `SIGKILL` while a tool call is in progress; the tool call's first signal is already in the file. |
 | A sample resumed from a checkpoint | `SIGKILL` in an agent's third turn. Inspect resumes the sample under a new uuid, so it is a new stream; the events restored from the checkpoint are in it under the ids they had in the killed run. |
@@ -225,7 +226,7 @@ Each test in `tests/test_signals.py` runs a scripted eval (no provider is called
 | A run whose signals cannot be written | The first sample reaches its first model call and stays there, with no model call made. When the directory can be written the run goes on by itself, and ends with every signal written. |
 | Signals that cannot be written from the middle of a sample, twice | The destination goes down for four seconds inside a tool call, and each sample has a limit of three. When a model is called, every signal emitted before the hook's wait for that call is written. With a `working_limit` both samples go on after the outage and finish. With a `time_limit` both end with that limit, still held. Either way the rebuilt log is the same and each sample's record says it was held. |
 | A held run can be stopped, three times | Held by an unwritable directory, by an address there is no exporter for, and by an exporter that raises. The held run uses under a second of CPU in three seconds, and Ctrl-C ends it, with its processor closed when the run returns. |
-| Signals under a Hawk job | `job`, `dataclassification`, and the `source` and `type` prefixes the bus will hold a runner to; `source` within EventBridge's 128 characters. |
+| Signals under a Hawk job | `job`, `compartment`, and the `source` and `type` prefixes the Signal Stream will hold a runner to; `source` within EventBridge's 128 characters. |
 | Imports | `import metr_signals` does not import Inspect. |
 
 `tests/test_processor.py` has a test for each path through the processor's states: `Ready` to `Closed`; signals emitted while an export is running; `Retrying` on its own clock, with a refused signal dropped; `Draining` that finishes when the destination comes back in time; `Draining` that ends at its deadline and says what is lost and why; a drain with no deadline that is given one; a `shutdown` that returns only once the exporter has shut down; a `shutdown` whose export never returns; a program that exits without `shutdown`; an exporter that raises; and a destination that refuses every signal.

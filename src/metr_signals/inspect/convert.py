@@ -19,8 +19,8 @@ from inspect_ai.log import (
 )
 from inspect_ai.model import ChatMessage
 
-from metr_signals.inspect.produce import NOT_EVENTS, InspectSignals, SampleEvents, log_publisher, name_of
-from metr_signals.signal import Signal, decode_body
+from metr_signals.inspect.produce import NOT_EVENTS, InspectSignals, SampleEvents, log_producer, name_of
+from metr_signals.signal import Signal, decode_data
 
 _events = pydantic.TypeAdapter(list[Event])
 _messages = pydantic.TypeAdapter(list[ChatMessage])
@@ -33,7 +33,7 @@ def signals_from_log(path: str | Path, job: str | None = None) -> Iterator[Signa
     """
     header = read_eval_log(str(path), header_only=True)
     spec = header.eval
-    signals = InspectSignals(log_publisher(spec.eval_id, job), spec.run_id, spec.eval_set_id)
+    signals = InspectSignals(log_producer(spec.eval_id, job), spec.run_id, spec.eval_set_id)
     yield signals.task_start(spec, header.plan)
     # One sample in memory at a time, in the order the log lists them (the order they finished).
     for summary in read_eval_log_sample_summaries(str(path)):
@@ -47,16 +47,16 @@ def signals_from_log(path: str | Path, job: str | None = None) -> Iterator[Signa
     yield signals.task_end(header)
 
 
-def _body(signal: Signal) -> dict[str, Any]:
+def _data(signal: Signal) -> dict[str, Any]:
     if signal.data is None:
-        raise ValueError(f"signal {signal.id} has no body here (it was moved to storage)")
-    body: dict[str, Any] = decode_body(signal.data)
-    return body
+        raise ValueError(f"signal {signal.id} has no data here (it was moved to storage)")
+    data: dict[str, Any] = decode_data(signal.data)
+    return data
 
 
 def _in_index_order(signals: list[Signal], name: str) -> list[Any]:
-    """The bodies of a sample's `message` or `call_message` signals as a list, by their index."""
-    entries = {_body(s)["index"]: _body(s)["message"] for s in signals if name_of(s) == name}
+    """The `data` of a sample's `message` or `call_message` signals as a list, by their index."""
+    entries = {_data(s)["index"]: _data(s)["message"] for s in signals if name_of(s) == name}
     missing = [i for i in range(len(entries)) if i not in entries]
     if missing:
         raise ValueError(f"{name} signals {missing[:5]} never arrived for {signals[0].subject}")
@@ -67,12 +67,12 @@ def final_events(signals: list[Signal]) -> list[Event]:
     """A sample's events as the log holds them, from that sample's signals alone.
 
     Takes the last attempt (everything after the last attempt that ended with a retry). For each
-    Inspect event it keeps the place of the first signal and the body of the last, since an event
+    Inspect event it keeps the place of the first signal and the `data` of the last, since an event
     is written when it is recorded and again when it completes. Then it puts the conversation
     back into the model events.
     """
     signals = sorted(signals, key=lambda s: s.sequence)
-    retried = [i for i, s in enumerate(signals) if name_of(s) == "sample_attempt_end" and _body(s)["will_retry"]]
+    retried = [i for i, s in enumerate(signals) if name_of(s) == "sample_attempt_end" and _data(s)["will_retry"]]
     last_attempt = signals[retried[-1] + 1 :] if retried else signals
 
     latest: dict[str, dict[str, Any]] = {}
@@ -80,7 +80,7 @@ def final_events(signals: list[Signal]) -> list[Event]:
         if name_of(signal) not in NOT_EVENTS:
             if signal.originid is None:
                 raise ValueError(f"event signal {signal.id} has no originid")
-            latest[signal.originid] = _body(signal)
+            latest[signal.originid] = _data(signal)
 
     # A message's index is its name for the whole sample, whichever attempt first sent it.
     pools = EventsData(
@@ -119,15 +119,15 @@ def log_from_signals(signals: Iterable[Signal]) -> EvalLog:
 
 
 def _task_log(task: list[Signal], by_subject: dict[str, list[Signal]]) -> EvalLog:
-    log = EvalLog.model_validate(_body([s for s in task if name_of(s) == "task_end"][-1])["log"])
+    log = EvalLog.model_validate(_data([s for s in task if name_of(s) == "task_end"][-1])["log"])
 
     # Each attempt at the task has its own eval id; the task's start signals give their order.
     starts = [s for s in task if name_of(s) == "task_start"]
-    attempt_of = {_body(s)["eval_id"]: n for n, s in enumerate(starts)}
+    attempt_of = {_data(s)["eval_id"]: n for n, s in enumerate(starts)}
 
     latest: dict[tuple[str | int, int], tuple[dict[str, Any], list[Signal]]] = {}
     for subject, group in by_subject.items():
-        ends = [_body(s) for s in group if name_of(s) == "sample_end"]
+        ends = [_data(s) for s in group if name_of(s) == "sample_end"]
         if subject.startswith("sample/") and ends and ends[0]["eval_id"] in attempt_of:
             end = ends[0]
             key = (end["sample"]["id"], end["sample"]["epoch"])

@@ -42,11 +42,11 @@ from inspect_ai.log import (
 from inspect_ai.model import ChatMessage
 from pydantic_core import to_jsonable_python
 
-from metr_signals.signal import Publisher, Signal
+from metr_signals.signal import Producer, Signal
 
 TYPE_PREFIX = "org.metr.inspect."
 TYPE_VERSION = ".v1"
-# Says which Inspect release wrote the body. The number in `type` changes only when a reader would break.
+# Says which Inspect release wrote the `data`. The number in `type` changes only when a consumer would break.
 DATASCHEMA = f"urn:metr:inspect:{inspect_ai.__version__}"
 
 # What Inspect writes in place of an image when the eval's `log_images` is off, and its test for one.
@@ -83,19 +83,19 @@ def without_images(value: Any) -> Any:
     return value
 
 
-def runner_publisher(job: str, run_id: str) -> Publisher:
-    """A run under a Hawk job. The bus holds a runner to a `source` that starts with its own job."""
-    return Publisher(f"/runner/{job}/{run_id}", job)
+def runner_producer(job: str, run_id: str) -> Producer:
+    """A run under a Hawk job. The Signal Stream holds a runner to a `source` that starts with its own job."""
+    return Producer(f"/runner/{job}/{run_id}", job)
 
 
-def local_publisher(run_id: str) -> Publisher:
+def local_producer(run_id: str) -> Producer:
     """A run that belongs to no Hawk job. Inspect makes the run id up, so a restarted run never reuses a stream's numbers."""
-    return Publisher(f"/inspect/{run_id}")
+    return Producer(f"/inspect/{run_id}")
 
 
-def log_publisher(eval_id: str, job: str | None = None) -> Publisher:
-    """A finished log being converted: a publisher of its own, the same for every conversion of that log."""
-    return Publisher(f"/log/{eval_id}", job)
+def log_producer(eval_id: str, job: str | None = None) -> Producer:
+    """A finished log being converted: a producer of its own, the same for every conversion of that log."""
+    return Producer(f"/log/{eval_id}", job)
 
 
 def sample_subject(sample_uuid: str) -> str:
@@ -108,17 +108,17 @@ def task_subject(task_id: str) -> str:
 
 
 class InspectSignals:
-    """Makes Inspect's signals for one run through one publisher: a stream per sample and per task."""
+    """Makes Inspect's signals for one run through one producer: a stream per sample and per task."""
 
-    def __init__(self, publisher: Publisher, run_id: str, eval_set_id: str | None) -> None:
-        self.publisher = publisher
+    def __init__(self, producer: Producer, run_id: str, eval_set_id: str | None) -> None:
+        self.producer = producer
         self.run_id = run_id
         self.eval_set_id = eval_set_id
 
     def signal(
         self, name: str, subject: str, time: datetime.datetime | str, data: dict[str, Any], originid: str | None = None
     ) -> Signal:
-        return self.publisher.signal(
+        return self.producer.signal(
             f"{TYPE_PREFIX}{name}{TYPE_VERSION}",
             subject,
             time,
@@ -181,7 +181,7 @@ class SampleEvents:
 
     Each attempt at the sample is published whole: call `new_attempt` when one begins. A retry
     that resumes from a checkpoint starts with events the last attempt already recorded, under
-    the same ids, and a reader takes a sample's events from its last attempt alone.
+    the same ids, and a consumer takes a sample's events from its last attempt alone.
     """
 
     def __init__(self, signals: InspectSignals, sample_uuid: str, log_images: bool = True) -> None:
@@ -190,20 +190,20 @@ class SampleEvents:
         self._log_images = log_images
         self._messages = MessagePoolIndex()
         self._calls = CallPoolIndex()
-        self._sent: dict[str, bytes] = {}  # Inspect event uuid -> digest of the body last written
-        self._held: dict[str, dict[str, Any]] = {}  # event uuid -> an in-progress body not written
+        self._sent: dict[str, bytes] = {}  # Inspect event uuid -> digest of the `data` last written
+        self._held: dict[str, dict[str, Any]] = {}  # event uuid -> in-progress `data` not written
 
     def new_attempt(self) -> None:
         self._sent, self._held = {}, {}
 
-    def _body(self, value: Any) -> Any:
-        body = jsonable_python(value)
-        return body if self._log_images else without_images(body)
+    def _data(self, value: Any) -> Any:
+        data = jsonable_python(value)
+        return data if self._log_images else without_images(data)
 
-    def _event_signal(self, body: dict[str, Any]) -> Signal:
+    def _event_signal(self, data: dict[str, Any]) -> Signal:
         # `originid` is Inspect's own id for the event: the same event reported twice is two
-        # signals with one originid, and a reader keeps the later one.
-        return self._signals.signal(body["event"], self._subject, body["timestamp"], body, originid=body["uuid"])
+        # signals with one originid, and a consumer keeps the later one.
+        return self._signals.signal(data["event"], self._subject, data["timestamp"], data, originid=data["uuid"])
 
     def signals(self, event: Event) -> list[Signal]:
         """The signals for one report of an event: any messages it is the first to carry, then the event."""
@@ -213,13 +213,13 @@ class SampleEvents:
 
             def add_message(_hash: str, message: ChatMessage) -> int:
                 index = self._messages.size
-                data = {"index": index, "message": self._body(message)}
+                data = {"index": index, "message": self._data(message)}
                 out.append(self._signals.signal("message", self._subject, time, data))
                 return index
 
             def add_call_message(_hash: str, message: Any) -> int:
                 index = self._calls.size
-                data = {"index": index, "message": self._body(message)}
+                data = {"index": index, "message": self._data(message)}
                 out.append(self._signals.signal("call_message", self._subject, time, data))
                 return index
 
@@ -233,24 +233,24 @@ class SampleEvents:
                 add_call=add_call_message,
             )
 
-        body = self._body(event)
-        uuid = body.get("uuid")
+        data = self._data(event)
+        uuid = data.get("uuid")
         if uuid is None:
             raise ValueError("an event has no uuid: the log was written before Inspect 0.3.113")
-        digest = hashlib.blake2b(json.dumps(body, sort_keys=True).encode(), digest_size=16).digest()
+        digest = hashlib.blake2b(json.dumps(data, sort_keys=True).encode(), digest_size=16).digest()
         if self._sent.get(uuid) == digest:
             # Back to what was last written, so anything held since is out of date.
             self._held.pop(uuid, None)
             return out
-        if body.get("pending") and uuid in self._sent:
-            self._held[uuid] = body
+        if data.get("pending") and uuid in self._sent:
+            self._held[uuid] = data
             return out
         self._held.pop(uuid, None)
         self._sent[uuid] = digest
-        out.append(self._event_signal(body))
+        out.append(self._event_signal(data))
         return out
 
     def unfinished(self) -> list[Signal]:
         """The last report held for each event that never completed, for the end of an attempt."""
         held, self._held = self._held, {}
-        return [self._event_signal(body) for body in held.values()]
+        return [self._event_signal(data) for data in held.values()]

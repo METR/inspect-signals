@@ -1,8 +1,8 @@
 """Check a finished log sample by sample: Inspect -> signals -> Inspect, with nothing lost.
 
 For running over many real logs. One sample is in memory at a time, and nothing is written
-except the result. Every signal goes through its JSON form on the way, as it would on a bus.
-The result holds counts and field paths only, never values from the log.
+except the result. Every signal goes through its JSON form on the way, as it would on the
+Signal Stream. The result holds counts and field paths only, never values from the log.
 """
 
 from __future__ import annotations
@@ -15,8 +15,8 @@ from inspect_ai.log import EvalLog, EvalSample, read_eval_log, read_eval_log_sam
 
 from metr_signals.inspect.compare import differences
 from metr_signals.inspect.convert import final_events
-from metr_signals.inspect.produce import InspectSignals, SampleEvents, jsonable_python, log_publisher, name_of
-from metr_signals.signal import Signal, decode_body
+from metr_signals.inspect.produce import InspectSignals, SampleEvents, jsonable_python, log_producer, name_of
+from metr_signals.signal import Signal, decode_data
 
 # What a sample that cannot be converted or rebuilt raises: bad or unexpected data in the log
 # (pydantic's ValidationError is a ValueError), or a field this code assumed and didn't find.
@@ -24,7 +24,10 @@ CONVERSION_ERRORS = (ValueError, KeyError, TypeError, IndexError, AttributeError
 
 
 def through_json(signal: Signal) -> Signal:
-    """The signal as a reader of a file or a bus gets it. `to_json` refuses anything that is not strict JSON."""
+    """The signal as a consumer of a file or the Signal Stream gets it.
+
+    `to_json` refuses anything that is not strict JSON.
+    """
     return Signal.from_json(signal.to_json())
 
 
@@ -35,7 +38,7 @@ def _paths(a: Any, b: Any) -> Counter[str]:
 def check_log(path: str | Path) -> dict[str, Any]:
     header = read_eval_log(str(path), header_only=True)
     spec = header.eval
-    producer = InspectSignals(log_publisher(spec.eval_id), spec.run_id, spec.eval_set_id)
+    producer = InspectSignals(log_producer(spec.eval_id), spec.run_id, spec.eval_set_id)
     result: dict[str, Any] = {
         "file": Path(path).name,
         "written_by_inspect": (spec.packages or {}).get("inspect_ai"),
@@ -65,7 +68,7 @@ def check_log(path: str | Path) -> dict[str, Any]:
     end = count(producer.task_end(header))
     original_header = jsonable_python(header.model_copy(update={"location": "", "etag": None}))
     rebuilt_header = jsonable_python(
-        EvalLog.model_validate(decode_body(end.data)["log"]).model_copy(update={"location": ""})
+        EvalLog.model_validate(decode_data(end.data)["log"]).model_copy(update={"location": ""})
     )
     result["header_differing_paths"] = dict(_paths(original_header, rebuilt_header))
 
@@ -79,8 +82,8 @@ def check_log(path: str | Path) -> dict[str, Any]:
             events = SampleEvents(producer, sample.uuid)
             signals = [count(s) for event in sample.events for s in events.signals(event)]
             signals.append(count(producer.sample_end(spec.eval_id, sample)))
-            end_body = decode_body(signals[-1].data)
-            rebuilt = EvalSample.model_validate({**end_body["sample"], "events": final_events(signals)})
+            end_data = decode_data(signals[-1].data)
+            rebuilt = EvalSample.model_validate({**end_data["sample"], "events": final_events(signals)})
             original = jsonable_python(sample)
             result["sample_fields_seen"].update(k for k, v in original.items() if v not in (None, [], {}))
             paths = _paths(original, jsonable_python(rebuilt))

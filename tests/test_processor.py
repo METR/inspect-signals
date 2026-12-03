@@ -214,11 +214,11 @@ def test_shutdown_ends_at_its_deadline_though_an_export_never_returns() -> None:
 
 def test_a_program_that_exits_without_shutdown_still_writes_what_is_queued(tmp_path: Path) -> None:
     program = (
-        "from metr_signals import BatchProcessor, DirectoryExporter, Publisher\n"
+        "from metr_signals import BatchProcessor, DirectoryExporter, Producer\n"
         f"processor = BatchProcessor(DirectoryExporter({str(tmp_path)!r}))\n"
-        "publisher = Publisher('/test/run')\n"
+        "producer = Producer('/test/run')\n"
         "for n in range(2000):\n"
-        "    processor.emit(publisher.signal('org.metr.test.thing.v1', 's', '2026-12-02T00:00:00+00:00', {'n': n}))\n"
+        "    processor.emit(producer.signal('org.metr.test.thing.v1', 's', '2026-12-02T00:00:00+00:00', {'n': n}))\n"
     )
     subprocess.run([sys.executable, "-c", program], cwd=REPO, check=True, timeout=60)
     assert n_of(read_signals(tmp_path)) == list(range(2000))

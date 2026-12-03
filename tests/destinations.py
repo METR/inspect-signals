@@ -8,24 +8,22 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-from metr_signals import Failure, Publisher, Signal
+from metr_signals import Failure, Producer, Signal
 
 
 class Numbered:
-    """Makes signals whose bodies are `{"n": 0}`, `{"n": 1}`, …, all of one stream."""
+    """Makes signals whose `data` is `{"n": 0}`, `{"n": 1}`, …, all of one stream."""
 
     def __init__(self) -> None:
-        self._publisher = Publisher("/test/run")
+        self._producer = Producer("/test/run")
         self._n = 0
 
     def __call__(self, count: int, pad: int = 0) -> list[Signal]:
-        """The next `count` signals, each body made `pad` bytes longer if asked."""
+        """The next `count` signals, the `data` of each made `pad` bytes longer if asked."""
         signals: list[Signal] = []
         for _ in range(count):
-            body = {"n": self._n, **({"pad": "x" * pad} if pad else {})}
-            signals.append(
-                self._publisher.signal("org.metr.test.thing.v1", "stream", "2026-12-02T00:00:00+00:00", body)
-            )
+            data = {"n": self._n, **({"pad": "x" * pad} if pad else {})}
+            signals.append(self._producer.signal("org.metr.test.thing.v1", "stream", "2026-12-02T00:00:00+00:00", data))
             self._n += 1
         return signals
 

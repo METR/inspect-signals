@@ -13,7 +13,7 @@ from metr_signals.exporters import (
     read_signals,
 )
 from metr_signals.processors import BatchProcessor, Closed, Draining, Processor, Ready, Retrying, open_processor
-from metr_signals.signal import Publisher, Signal, decode_body, encode_body
+from metr_signals.signal import Producer, Signal, decode_data, encode_data
 
 __all__ = [
     "BatchProcessor",
@@ -27,13 +27,13 @@ __all__ = [
     "Offload",
     "PayloadStore",
     "Processor",
-    "Publisher",
+    "Producer",
     "Reader",
     "Ready",
     "Retrying",
     "Signal",
-    "decode_body",
-    "encode_body",
+    "decode_data",
+    "encode_data",
     "open_exporter",
     "open_processor",
     "read_signals",

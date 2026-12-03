@@ -22,7 +22,7 @@ LIMIT = 2000
 
 def test_only_a_path_or_a_file_url_is_a_local_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.chdir(tmp_path)
-    # An address meant for a bus or a bucket is never taken for a directory named like it.
+    # An address meant for the Signal Stream or a bucket is never taken for a directory named like it.
     for address in ["s3://bucket/signals", "S3://bucket/signals", "gs://bucket/signals", "arn:aws:events:bus", ""]:
         with pytest.raises(NotImplementedError):
             open_exporter(address)
@@ -33,7 +33,7 @@ def test_only_a_path_or_a_file_url_is_a_local_directory(tmp_path: Path, monkeypa
     assert sorted(path.name for path in tmp_path.iterdir()) == ["more", "signals", "with:colon"]
 
 
-def test_a_body_over_the_limit_goes_to_storage_and_the_reader_puts_it_back(tmp_path: Path) -> None:
+def test_data_over_the_limit_goes_to_storage_and_the_reader_puts_it_back(tmp_path: Path) -> None:
     numbered = Numbered()
     (small,), (big,) = numbered(1), numbered(1, pad=3 * LIMIT)
     exporter = Offload(DirectoryExporter(tmp_path), LIMIT, DirectoryPayloads(tmp_path))
@@ -44,8 +44,8 @@ def test_a_body_over_the_limit_goes_to_storage_and_the_reader_puts_it_back(tmp_p
     first, second = (json.loads(line) for line in raw)
     assert all(len(line) <= LIMIT for line in raw)
     assert first["data"] == small.data and "dataref" not in first
-    # The big one travels without its body, which is a file named by the hash of its bytes.
-    assert "data" not in second and second["dataref"] == f"bodies/{second['datasha256']}.json"
+    # The big one travels without its `data`, which is a file named by the hash of its bytes.
+    assert "data" not in second and second["dataref"] == f"data/{second['datasha256']}.json"
     assert hashlib.sha256((tmp_path / second["dataref"]).read_bytes()).hexdigest() == second["datasha256"]
 
     assert [signal.data for signal in read_signals(tmp_path)] == [small.data, big.data]
@@ -74,7 +74,7 @@ def test_offload_reports_failures_as_the_signals_it_was_given(tmp_path: Path) ->
     assert destination.took == [signals[0]]
     assert not list(tmp_path.rglob("*.partial")), "a store that failed leaves nothing behind"
 
-    # The destination is down: what comes back is the signal as given, body and all.
+    # The destination is down: what comes back is the signal as given, `data` and all.
     destination.down = True
     assert [failure.signal for failure in exporter.export(signals[1:])] == signals[1:]
 
@@ -84,7 +84,7 @@ def test_offload_reports_failures_as_the_signals_it_was_given(tmp_path: Path) ->
     assert [signal.dataref is not None for signal in destination.took] == [False, True, False]
 
 
-def test_a_signal_too_long_even_without_its_body_is_refused(tmp_path: Path) -> None:
+def test_a_signal_too_long_even_without_its_data_is_refused(tmp_path: Path) -> None:
     exporter = Offload(DirectoryExporter(tmp_path), 100, DirectoryPayloads(tmp_path))
     (signal,) = Numbered()(1)
     (failure,) = exporter.export([signal])
@@ -147,7 +147,7 @@ def test_reading_a_signal_whose_payload_is_missing_or_not_the_one_stored(tmp_pat
     exporter = Offload(DirectoryExporter(tmp_path), LIMIT, DirectoryPayloads(tmp_path))
     assert exporter.export(Numbered()(1, pad=3 * LIMIT)) == []
     exporter.shutdown()
-    (payload,) = (tmp_path / "bodies").glob("*.json")
+    (payload,) = (tmp_path / "data").glob("*.json")
 
     payload.write_bytes(payload.read_bytes().replace(b"x", b"y", 1))
     with pytest.raises(ValueError, match="is not the one signal"):

@@ -1,6 +1,6 @@
-"""What a publisher hands signals to. Nothing here imports Inspect.
+"""What a producer hands signals to. Nothing here imports Inspect.
 
-    Processor   emit(signal) is called where the publisher cannot wait
+    Processor   emit(signal) is called where the producer cannot wait
                 force_flush() returns once every signal emitted before the call is written
                 shutdown()
 
@@ -33,7 +33,7 @@ logger = logging.getLogger(__name__)
 
 class Processor(Protocol):
     def emit(self, signal: Signal) -> None:
-        """Take a signal. Called where the publisher cannot wait, so it never waits on the destination."""
+        """Take a signal. Called where the producer cannot wait, so it never waits on the destination."""
         ...
 
     async def force_flush(self, timeout: float | None = None) -> bool:
@@ -92,7 +92,7 @@ State = Ready | Retrying | Draining | Closed
 class BatchProcessor:
     """A queue and one worker thread between `emit` and `exporter`.
 
-    The thread is the only caller of the exporter, so an export never runs on the publisher's
+    The thread is the only caller of the exporter, so an export never runs on the producer's
     event loop and never overlaps another. It wakes when a signal is emitted and when a time
     it is waiting for comes (the next retry, the shutdown deadline); nothing has to call in
     for a retry to happen.
@@ -117,7 +117,8 @@ class BatchProcessor:
     Signals reach the exporter in the order they were emitted, and one that failed goes again
     ahead of everything emitted after it. Order at the destination is then the exporter's to
     keep: one that fails a signal and takes a later signal of the same batch has them out of
-    order (the directory's exporter never does; a bus that answers for each entry can).
+    order (the directory's exporter never does; the Signal Stream's can, if it answers for
+    each entry).
     """
 
     def __init__(

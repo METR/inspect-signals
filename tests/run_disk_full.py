@@ -15,16 +15,16 @@ import resource
 import sys
 from pathlib import Path
 
-from metr_signals import BatchProcessor, DirectoryExporter, Publisher, read_signals
+from metr_signals import BatchProcessor, DirectoryExporter, Producer, read_signals
 
 
 async def main(directory: str) -> None:
-    publisher = Publisher("/test/run")
+    producer = Producer("/test/run")
     processor = BatchProcessor(DirectoryExporter(directory), retry_after=0.1)
 
     def emit(n: int) -> None:
-        body = {"n": n, "pad": "x" * 3000}
-        processor.emit(publisher.signal("org.metr.test.thing.v1", "stream", "2026-12-02T00:00:00+00:00", body))
+        data = {"n": n, "pad": "x" * 3000}
+        processor.emit(producer.signal("org.metr.test.thing.v1", "stream", "2026-12-02T00:00:00+00:00", data))
 
     emit(0)
     if not await processor.force_flush(5):

@@ -42,7 +42,7 @@ def _write(log: str, directory: str, job: str | None) -> int:
 def _line(signal: Signal) -> str:
     data = signal.data or {}
     about = data.get("function") or data.get("model") or data.get("name") or ""
-    note = "in progress" if data.get("pending") else "body in storage" if signal.dataref else ""
+    note = "in progress" if data.get("pending") else "data in storage" if signal.dataref else ""
     stream = signal.source.rsplit("/", 2)[-2] + "/" + signal.source.rsplit("/", 1)[-1][:8]
     return f"{stream:<16} {signal.sequence[-4:]}  {name_of(signal):<22} {str(about)[:28]:<28} {note}".rstrip()
 
@@ -50,7 +50,7 @@ def _line(signal: Signal) -> str:
 def _show(directory: str, follow: bool) -> None:
     shown = 0
     while True:
-        # The lines alone: a body that was moved to storage is not fetched to print a line about it.
+        # The lines alone: `data` that was moved to storage is not fetched to print a line about it.
         signals = read_signals(directory, payloads=False) if Path(directory).exists() else []
         for signal in signals[shown:]:
             print(_line(signal), flush=True)

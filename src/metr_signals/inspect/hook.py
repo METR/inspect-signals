@@ -1,4 +1,4 @@
-"""The live publisher: writes a signal when Inspect records an event and again when it completes.
+"""The live producer: writes a signal when Inspect records an event and again when it completes.
 
 METR_SIGNALS_TO   where signals go: a local directory. The hook is off without it.
 METR_SIGNALS_JOB  the Hawk job this run belongs to. Hawk knows it and Inspect does not, so it
@@ -44,7 +44,7 @@ from inspect_ai.hooks import (
 from inspect_ai.log import Transcript, read_eval_log_async, transcript
 from inspect_ai.util import suspend_working_limit
 
-from metr_signals.inspect.produce import InspectSignals, SampleEvents, local_publisher, runner_publisher
+from metr_signals.inspect.produce import InspectSignals, SampleEvents, local_producer, runner_producer
 from metr_signals.processors import Processor, open_processor
 from metr_signals.signal import Signal
 
@@ -133,8 +133,8 @@ class SignalHooks(Hooks):
     def _run(self, run_id: str, eval_set_id: str | None) -> InspectSignals:
         if run_id not in self._runs:
             job = os.environ.get(JOB_ENV)
-            publisher = runner_publisher(job, run_id) if job else local_publisher(run_id)
-            self._runs[run_id] = InspectSignals(publisher, run_id, eval_set_id)
+            producer = runner_producer(job, run_id) if job else local_producer(run_id)
+            self._runs[run_id] = InspectSignals(producer, run_id, eval_set_id)
         return self._runs[run_id]
 
     def _follow(self, run: InspectSignals, eval_id: str, sample_id: str) -> None:

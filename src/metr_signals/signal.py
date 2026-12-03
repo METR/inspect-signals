@@ -1,8 +1,8 @@
-"""A signal, and what any publisher needs to make one. Nothing here imports Inspect.
+"""A signal, and what any producer needs to make one. Nothing here imports Inspect.
 
-A signal is a CloudEvents 1.0 event: the same keys for every publisher, around a body in the
-publisher's own format. What each key means is METR's event spec ("Event spec: every signal is
-a CloudEvent"); this module is that spec as a type.
+A signal is a CloudEvents 1.0 event: the same attributes for every producer, around `data` in
+the producer's own format. What each attribute means is METR's event spec ("Event spec: every
+signal is a CloudEvent"); this module is that spec as a type.
 """
 
 from __future__ import annotations
@@ -19,6 +19,7 @@ from typing import Any, Literal
 import pydantic
 
 ID_NAMESPACE = uuid.UUID("5d0e7c1e-3f0a-4a57-9a56-2f1d1c3c8a10")
+DEFAULT_COMPARTMENT = "default"
 NUMBER_DOUBLE = "$numberDouble"
 _NON_FINITE = {"NaN": math.nan, "Infinity": math.inf, "-Infinity": -math.inf}
 _SURROGATE = re.compile("[\ud800-\udfff]")
@@ -31,7 +32,7 @@ class Signal(pydantic.BaseModel):
     sequence: str
     type: str
     time: str
-    dataclassification: Literal["restricted", "internal"]
+    compartment: str
     dataschema: str | None = None
     subject: str | None = None
     job: str | None = None
@@ -54,21 +55,21 @@ class Signal(pydantic.BaseModel):
         # Python's parser, not pydantic's, which refuses the escape of half a surrogate pair.
         return cls.model_validate(json.loads(line))
 
-    def body_bytes(self) -> bytes:
+    def data_bytes(self) -> bytes:
         """`data` alone as JSON: what goes to storage when the signal is too big for its destination."""
         return _strict_json(self.data).encode()
 
-    def without_body(self, dataref: str, body: bytes) -> Signal:
-        """The signal as it travels when `body`, its `body_bytes()`, is in storage at `dataref`."""
+    def without_data(self, dataref: str, data_bytes: bytes) -> Signal:
+        """The signal as it travels when `data_bytes`, what its `data_bytes()` returns, is in storage at `dataref`."""
         return self.model_copy(
-            update={"data": None, "dataref": dataref, "datasha256": hashlib.sha256(body).hexdigest()}
+            update={"data": None, "dataref": dataref, "datasha256": hashlib.sha256(data_bytes).hexdigest()}
         )
 
-    def with_body(self, body: bytes) -> Signal:
-        """The signal with the body fetched from `dataref` put back, once it is seen to be the body that was stored."""
-        if hashlib.sha256(body).hexdigest() != self.datasha256:
-            raise ValueError(f"the body at {self.dataref} is not the one signal {self.id} was sent with")
-        return self.model_copy(update={"data": json.loads(body)})
+    def with_data(self, data_bytes: bytes) -> Signal:
+        """The signal with the `data` fetched from `dataref` put back, once it is seen to be what was stored."""
+        if hashlib.sha256(data_bytes).hexdigest() != self.datasha256:
+            raise ValueError(f"the data at {self.dataref} is not the one signal {self.id} was sent with")
+        return self.model_copy(update={"data": json.loads(data_bytes)})
 
 
 def _strict_json(value: Any) -> str:
@@ -78,37 +79,37 @@ def _strict_json(value: Any) -> str:
     return text
 
 
-def encode_body(value: Any) -> Any:
+def encode_data(value: Any) -> Any:
     """`value` as JSON can hold it: NaN and the infinities become `{"$numberDouble": "NaN"}`.
 
-    The form is MongoDB's Extended JSON. `decode_body` turns it back.
+    The form is MongoDB's Extended JSON. `decode_data` turns it back.
     """
     if isinstance(value, float) and not math.isfinite(value):
         return {NUMBER_DOUBLE: "NaN" if math.isnan(value) else ("Infinity" if value > 0 else "-Infinity")}
     if isinstance(value, dict):
-        return {key: encode_body(item) for key, item in value.items()}
+        return {key: encode_data(item) for key, item in value.items()}
     if isinstance(value, list):
-        return [encode_body(item) for item in value]
+        return [encode_data(item) for item in value]
     return value
 
 
-def decode_body(value: Any) -> Any:
+def decode_data(value: Any) -> Any:
     if isinstance(value, dict):
         if len(value) == 1 and value.get(NUMBER_DOUBLE) in _NON_FINITE:
             return _NON_FINITE[value[NUMBER_DOUBLE]]
-        return {key: decode_body(item) for key, item in value.items()}
+        return {key: decode_data(item) for key, item in value.items()}
     if isinstance(value, list):
-        return [decode_body(item) for item in value]
+        return [decode_data(item) for item in value]
     return value
 
 
-class Publisher:
-    """Stamps and numbers what one publisher sends in one run: a numbered stream per `source`.
+class Producer:
+    """Stamps and numbers what one producer sends in one run: a numbered stream per `source`.
 
     `source_start` is the part of every `source` that says who is publishing, the part a
     credential can vouch for (a Hawk runner's is `/runner/<job>/<run>`). `job` is the Hawk job
-    the signals belong to, if any; a signal with a job may be read by whoever may read the job,
-    and one without by any staff.
+    the signals belong to, if any. A signal is kept in exactly one compartment, almost always
+    `default`, and who may read it is worked out when it is read.
     """
 
     def __init__(self, source_start: str, job: str | None = None) -> None:
@@ -137,10 +138,10 @@ class Publisher:
             sequence=sequence,
             type=type,
             time=time if isinstance(time, str) else time.isoformat(),
-            dataclassification="restricted" if self.job else "internal",
+            compartment=DEFAULT_COMPARTMENT,
             dataschema=dataschema,
             subject=subject,
             job=self.job,
             originid=originid,
-            data=encode_body(data),
+            data=encode_data(data),
         )
