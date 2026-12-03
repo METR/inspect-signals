@@ -2,20 +2,24 @@ import datetime
 import json
 import math
 
+from pydantic import JsonValue
+
 from metr_signals import Producer, Signal, decode_data
 
 NOW = datetime.datetime(2026, 12, 3, 18, 4, 11, tzinfo=datetime.UTC)
 
 
 def test_a_signal_reads_back_as_it_was_written() -> None:
-    data = {"score": math.nan, "bounds": [math.inf, -math.inf], "text": "half a pair: \ud83d"}
+    data: dict[str, JsonValue] = {"score": math.nan, "bounds": [math.inf, -math.inf], "text": "half a pair: \ud83d"}
     signal = Producer("/inspect/run").signal("org.metr.inspect.score.v1", "sample/a", NOW, data, originid="event-1")
     line = signal.to_json()
     json.loads(line.encode())  # the line encodes as UTF-8 although the text holds a lone surrogate
     back = Signal.from_json(line)
     assert back == signal
-    decoded = decode_data(back.data)
-    assert math.isnan(decoded.pop("score")) and decoded == {k: v for k, v in data.items() if k != "score"}
+    decoded = decode_data(back.data or {})
+    score = decoded.pop("score")
+    assert isinstance(score, float) and math.isnan(score)
+    assert decoded == {key: value for key, value in data.items() if key != "score"}
 
 
 def test_each_stream_is_numbered_from_one() -> None:
