@@ -1,13 +1,10 @@
 [project]
 name = "metr-signals"
 version = "0.0.1"
-description = "Inspect logs as a stream of signals (CloudEvents), and back."
+description = "Signals (CloudEvents 1.0), where they go, and Inspect as a producer of them."
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = ["inspect-ai>=0.3.292", "pydantic>=2.9"]
-
-[project.entry-points.inspect_ai]
-metr_signals = "metr_signals._registry"
 
 [dependency-groups]
 dev = ["pytest>=8", "ruff>=0.8", "basedpyright>=1.20"]
@@ -19,13 +16,15 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = ["src/metr_signals"]
 
-# The Inspect build Hawk pins (hawk/pyproject.toml). The library uses a few private Inspect
-# functions, so its tests must run on the build the runner uses.
+# The Inspect build Hawk pins (hawk/pyproject.toml), so the tests run on what a runner runs.
 [tool.uv.sources]
 inspect-ai = { url = "https://github.com/METR/inspect_ai/releases/download/hawk-wheels/20261127155317-89dafbcb6af4/inspect_ai-0.3.293.dev19%2Bg89dafbcb6-py3-none-any.whl" }
 
 [tool.ruff]
 line-length = 120
+
+[tool.basedpyright]
+typeCheckingMode = "standard"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

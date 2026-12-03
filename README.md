@@ -1,53 +1,19 @@
 # metr-signals
 
-Inspect logs as a stream of signals, and back.
+Signals as METR's event spec defines them ([Event spec: every signal is a CloudEvent](https://docs.google.com/document/d/1vBdi5TeEicJO2NdFirj_nPfSA5ME8WIBJi8RZinN8Dk/edit)), and Inspect as a producer of them.
 
-A signal is a CloudEvents 1.0 event whose body is an Inspect object, written the way Inspect writes it to a log. This package has:
+## The signal type
 
-- **The format** (`fmt.py`): the keys, the signal types, and the one place an Inspect object becomes a signal.
-- **A hook** (`hook.py`) that writes signals while an eval runs. Inspect loads it when the package is installed. It is off unless `METR_SIGNALS_FILE` names a file, and then it writes one signal per line.
-- **A converter** (`convert.py`): `signals_from_log` reads a finished `.eval` into signals, and `log_from_signals` rebuilds a log from signals alone.
-- **A checker** (`check.py`): `check_log` turns every sample of a log into signals and back and reports any field that differs. Run it over real logs to prove nothing is lost.
+`metr_signals.Signal` is the spec as a type: a CloudEvents 1.0 event, the spec's attributes around `data` in its source's own format.
 
-The design, the measurements behind it and the open questions are in Panda's notes (`inspect-notes/results-v2/signals/FINDINGS.md`). This is v0: signals go to a file, and the `.eval` is still the record.
-
-## The keys
-
-```ts
-type Signal = {
-  specversion: "1.0";
-  id: string;           // unique; the producer sets it
-  source: string;       // one numbered stream: "/inspect/<run id>/sample/<uuid>"
-  sequence: string;     // 1, 2, 3… within source; ten digits
-  type: string;         // "org.metr.inspect.<name>.v1"
-  dataschema: string;   // "urn:metr:inspect:<Inspect version>"
-  subject: string;      // "sample/<sample uuid>" or "task/<task id>"
-  time: string;
-  namespace: string;    // "default"; picks who may read it
-  job?: string;         // the eval set id
-  originid?: string;    // Inspect's own id for the event
-  lane?: string;        // "live" from the hook, "backfill" when read from a finished log
-  data: object;
-};
-```
-
-## Use
-
-```python
-from metr_signals import signals_from_log, log_from_signals, write_jsonl, read_jsonl, check_log
-
-write_jsonl(signals_from_log("run.eval"), "run.signals.jsonl")
-log = log_from_signals(read_jsonl("run.signals.jsonl"))
-report = check_log("run.eval")  # counts and field paths, never values from the log
-```
-
-To write signals from a live eval, install the package where Inspect runs and set `METR_SIGNALS_FILE=/path/to/signals.jsonl`. Set `INSPECT_REQUIRED_HOOKS=metr_signals/signals` to make the eval fail at startup if the hook is missing.
+- `Signal.to_json()` and `Signal.from_json()` are the spec's form over HTTP: one line of strict JSON. A number JSON cannot hold is written `{"$numberDouble": "NaN"}` (`encode_data`, and `decode_data` to turn it back).
+- `Producer(source_start, job)` mints signals. `producer.signal(type, stream, time, data)` is the next signal of the stream `<source_start>/<stream>`, numbered from 1.
 
 ## Develop
 
 ```
 uv sync
+just lint
+just typecheck
 just test
 ```
-
-The tests run a scripted eval (no provider is called) with the hook on, then rebuild the log from the hook's signals and from the log's own signals and compare. `pyproject.toml` pins the Inspect build Hawk's runner uses, because the library calls a few private Inspect functions; move the pin when Hawk's moves and run the tests.
