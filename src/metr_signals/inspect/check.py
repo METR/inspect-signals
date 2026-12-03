@@ -38,7 +38,7 @@ def _paths(a: Any, b: Any) -> Counter[str]:
 def check_log(path: str | Path) -> dict[str, Any]:
     header = read_eval_log(str(path), header_only=True)
     spec = header.eval
-    producer = InspectSignals(log_producer(spec.eval_id), spec.run_id, spec.eval_set_id)
+    of_this_log = InspectSignals(log_producer(spec.eval_id), spec.run_id, spec.eval_set_id)
     result: dict[str, Any] = {
         "file": Path(path).name,
         "written_by_inspect": (spec.packages or {}).get("inspect_ai"),
@@ -64,8 +64,8 @@ def check_log(path: str | Path) -> dict[str, Any]:
         result["signals_by_type"][name_of(signal)] += 1
         return through_json(signal)
 
-    count(producer.task_start(spec, header.plan))
-    end = count(producer.task_end(header))
+    count(of_this_log.task_start(spec, header.plan))
+    end = count(of_this_log.task_end(header))
     original_header = jsonable_python(header.model_copy(update={"location": "", "etag": None}))
     rebuilt_header = jsonable_python(
         EvalLog.model_validate(decode_data(end.data)["log"]).model_copy(update={"location": ""})
@@ -79,9 +79,9 @@ def check_log(path: str | Path) -> dict[str, Any]:
             if sample.uuid is None:
                 result["samples_without_uuid"] += 1
                 continue
-            events = SampleEvents(producer, sample.uuid)
+            events = SampleEvents(of_this_log, sample.uuid)
             signals = [count(s) for event in sample.events for s in events.signals(event)]
-            signals.append(count(producer.sample_end(spec.eval_id, sample)))
+            signals.append(count(of_this_log.sample_end(spec.eval_id, sample)))
             end_data = decode_data(signals[-1].data)
             rebuilt = EvalSample.model_validate({**end_data["sample"], "events": final_events(signals)})
             original = jsonable_python(sample)

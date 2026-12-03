@@ -62,7 +62,7 @@ def rebuilt_from(directory: Path, tmp_path: Path) -> Path:
 def no_gaps(directory: Path) -> None:
     """Every stream counts 1, 2, 3 with nothing missing and nothing twice.
 
-    From the files' own lines: the reader passes over a signal that is in a file twice.
+    From the files' own lines, so a signal written twice would show.
     """
     numbers: dict[str, list[int]] = {}
     for line in strict_lines(directory):
@@ -569,7 +569,7 @@ def test_signals_under_a_hawk_job_have_the_attributes_the_signal_stream_will_che
     lines = strict_lines(live)
     assert lines
     for line in lines:
-        # What a runner's credential is held to (the IAM condition checked on the real Signal Stream).
+        # What a runner's credential is held to (the IAM condition, tried on a real EventBridge bus).
         assert line["job"] == "job-a" and line["compartment"] == "default"
         assert str(line["type"]).startswith("org.metr.inspect.") and str(line["type"]).endswith(".v1")
         assert str(line["source"]).startswith("/runner/job-a/")
