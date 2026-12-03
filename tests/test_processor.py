@@ -10,13 +10,19 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import subprocess
+import sys
+import threading
 import time
 from collections.abc import Callable, Sequence
+from pathlib import Path
 
 import pytest
 
-from metr_signals import BatchProcessor, Closed, Draining, Failure, Ready, Retrying, Signal
-from tests.destinations import Destination, Numbered
+from metr_signals import BatchProcessor, Closed, Draining, Failure, Ready, Retrying, Signal, read_signals
+from tests.destinations import Destination, Numbered, n_of
+
+REPO = Path(__file__).parent.parent
 
 # One test here makes the worker thread die on purpose, and pytest reports that in whichever
 # test is running when the thread has finished dying.
@@ -42,9 +48,37 @@ def test_ready_exports_what_is_emitted_and_shutdown_ends_in_closed() -> None:
 
         assert await processor.shutdown(5)
         assert processor.state == Closed(lost=0) and destination.is_shut_down
-        # Nothing is taken after shutdown, and a wait for it says so at once.
+        assert await processor.force_flush(60) and await processor.shutdown(60), "both return at once when closed"
+
+        # A signal emitted after shutdown is not taken. It is lost, it is counted, and a wait says so at once.
         processor.emit(numbered(1)[0])
-        assert destination.has == [0, 1, 2]
+        assert destination.has == [0, 1, 2] and processor.state == Closed(lost=1)
+        assert not await asyncio.wait_for(processor.force_flush(60), timeout=5)
+
+    asyncio.run(main())
+
+
+def test_signals_emitted_while_an_export_is_running_follow_it_in_order() -> None:
+    class Slow(Destination):
+        def __init__(self) -> None:
+            super().__init__()
+            self.started, self.go_on = threading.Event(), threading.Event()
+
+        def export(self, signals: Sequence[Signal]) -> list[Failure]:
+            self.started.set()
+            self.go_on.wait()
+            return super().export(signals)
+
+    async def main() -> None:
+        numbered, destination = Numbered(), Slow()
+        processor = BatchProcessor(destination)
+        processor.emit(numbered(1)[0])
+        await until(destination.started.is_set)
+        for signal in numbered(3):
+            processor.emit(signal)
+        destination.go_on.set()
+        assert await processor.shutdown(5)
+        assert destination.has == [0, 1, 2, 3] and processor.state == Closed(lost=0)
 
     asyncio.run(main())
 
@@ -89,8 +123,13 @@ def test_draining_writes_what_is_left_when_the_destination_comes_back_in_time() 
 
         shutdown = asyncio.create_task(processor.shutdown(10))
         await until(lambda: isinstance(processor.state, Draining))
+        # A second shutdown changes nothing: the first deadline stands, though this one asks for less.
+        again = asyncio.create_task(processor.shutdown(0.1))
+        await asyncio.sleep(1.5)
+        assert isinstance(processor.state, Draining) and not again.done()
+
         destination.down = False
-        assert await shutdown
+        assert await shutdown and await again
         assert processor.state == Closed(lost=0) and destination.has == [0, 1]
 
     asyncio.run(main())
@@ -111,6 +150,47 @@ def test_draining_ends_at_its_deadline_and_says_what_is_lost(caplog: pytest.LogC
 
     asyncio.run(main())
     assert "2 signal(s) were never written and are lost" in caplog.text
+
+
+def test_shutdown_ends_at_its_deadline_though_an_export_never_returns() -> None:
+    class Stuck(Destination):
+        def __init__(self) -> None:
+            super().__init__()
+            self.let_go = threading.Event()
+
+        def export(self, signals: Sequence[Signal]) -> list[Failure]:
+            self.let_go.wait()
+            return super().export(signals)
+
+    async def main() -> None:
+        numbered, destination = Numbered(), Stuck()
+        processor = BatchProcessor(destination)
+        for signal in numbered(2):
+            processor.emit(signal)
+        started = time.monotonic()
+        assert not await processor.shutdown(0.2)
+        # A second past the deadline, without the worker.
+        assert 1.2 <= time.monotonic() - started < 3
+        assert isinstance(processor.state, Closed) and processor.state.lost >= 1
+
+        # The export does return, late, having written everything: then nothing was lost after all.
+        destination.let_go.set()
+        await until(lambda: processor.state == Closed(lost=0))
+        assert destination.has == [0, 1]
+
+    asyncio.run(main())
+
+
+def test_a_program_that_exits_without_shutdown_still_writes_what_is_queued(tmp_path: Path) -> None:
+    program = (
+        "from metr_signals import BatchProcessor, DirectoryExporter, Publisher\n"
+        f"processor = BatchProcessor(DirectoryExporter({str(tmp_path)!r}))\n"
+        "publisher = Publisher('/test/run')\n"
+        "for n in range(2000):\n"
+        "    processor.emit(publisher.signal('org.metr.test.thing.v1', 's', '2026-12-02T00:00:00+00:00', {'n': n}))\n"
+    )
+    subprocess.run([sys.executable, "-c", program], cwd=REPO, check=True, timeout=60)
+    assert n_of(read_signals(tmp_path)) == list(range(2000))
 
 
 def test_an_exporter_that_raises_ends_in_closed() -> None:

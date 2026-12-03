@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 import sys
+from collections.abc import Sequence
 
 import inspect_ai._util._async as inspect_async
 from inspect_ai import eval_set
@@ -18,14 +19,30 @@ from inspect_ai.model import get_model
 from inspect_ai.util import CheckpointConfig, TurnInterval
 
 import metr_signals.inspect._registry  # noqa: F401  registers the hook when the package isn't installed
+from metr_signals import BatchProcessor, Failure, Signal
+from metr_signals.inspect import hook
 from metr_signals.inspect.hook import SignalHooks
 from tests import tasks
 
 
+class Broken:
+    """An exporter that breaks its contract: it raises where it may only return failures."""
+
+    def export(self, signals: Sequence[Signal]) -> list[Failure]:
+        raise RuntimeError("an exporter returns failures, it does not raise")
+
+    def shutdown(self) -> None:
+        pass
+
+
 def main() -> None:
+    # For the tests that stop a held run, which should not take the 30 and 60 seconds a real one does.
     if "TEST_SHUTDOWN_SECONDS" in os.environ:
-        # For a test that stops a run whose signals cannot be written, and should not take 30 seconds.
         SignalHooks.shutdown_seconds = float(os.environ["TEST_SHUTDOWN_SECONDS"])
+    if "TEST_HOLD_LOG_SECONDS" in os.environ:
+        SignalHooks.hold_log_seconds = float(os.environ["TEST_HOLD_LOG_SECONDS"])
+    if "TEST_EXPORTER_RAISES" in os.environ:
+        hook.open_processor = lambda address: BatchProcessor(Broken())
     checkpoints = sys.argv[2:] == ["checkpoints"]
     success, _ = eval_set(
         tasks.agent_task() if checkpoints else tasks.small_task(),

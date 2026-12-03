@@ -113,20 +113,22 @@ class SignalHooks(Hooks):
         on a person or an approver. The sample's time limit is clock time and is left to run.
         """
         with suspend_working_limit():
-            held = 0.0
-            while not await self._all_written(self.hold_log_seconds):
-                held += self.hold_log_seconds
+            started = anyio.current_time()
+            say_at = started + self.hold_log_seconds
+            while not await self._all_written(say_at - anyio.current_time()):
+                # The answer can be an immediate no: there is no exporter for the address, or the
+                # processor has closed because its exporter broke. Nothing may go on then either.
+                # It is the same hold as for a destination that is down, until a person stops the run.
+                await anyio.sleep_until(say_at)
                 # Logged from the sample, so the sample's own record shows that it was held.
                 why = self._no_exporter or "the signals emitted so far are not written"
-                logger.warning("held before a model call for %.0f seconds: %s", held, why)
+                logger.warning("held before a model call for %.0f seconds: %s", say_at - started, why)
+                say_at += self.hold_log_seconds
 
     async def _all_written(self, timeout: float) -> bool:
         if self._no_exporter is not None:
-            # Nothing can be published, so nothing may go on: the same hold as a destination
-            # that is down.
-            await anyio.sleep(timeout)
             return False
-        return self._processor is None or await self._processor.force_flush(timeout)
+        return self._processor is None or await self._processor.force_flush(max(0.0, timeout))
 
     def _run(self, run_id: str, eval_set_id: str | None) -> InspectSignals:
         if run_id not in self._runs:

@@ -304,23 +304,45 @@ def test_a_run_makes_no_model_call_while_its_signals_cannot_be_written(tmp_path:
     assert compare_meaning(max(log_dir.glob("*.eval")), rebuilt_from(live, tmp_path)) == {}
 
 
-@pytest.mark.parametrize("destination", ["a-file-in-the-way/signals", "s3://no-exporter-for-this-yet/signals"])
-def test_a_held_run_can_be_stopped(tmp_path: Path, destination: str) -> None:
+@pytest.mark.parametrize(
+    "held_by",
+    [
+        pytest.param({"METR_SIGNALS_TO": "a-file-in-the-way/signals"}, id="a-directory-that-cannot-be-written"),
+        # Nothing can be published, so nothing may go on either.
+        pytest.param({"METR_SIGNALS_TO": "s3://no-exporter-for-this-yet/signals"}, id="an-address-with-no-exporter"),
+        # The processor closes at the first export, with the run still going.
+        pytest.param({"METR_SIGNALS_TO": "anywhere", "TEST_EXPORTER_RAISES": "1"}, id="an-exporter-that-raises"),
+    ],
+)
+def test_a_held_run_can_be_stopped(tmp_path: Path, held_by: dict[str, str]) -> None:
     (tmp_path / "a-file-in-the-way").write_text("")
-    to = destination if "://" in destination else str(tmp_path / destination)
     notes = tmp_path / "notes"
-    env = {**os.environ, "METR_SIGNALS_TO": to, "TEST_NOTES": str(notes), "TEST_SHUTDOWN_SECONDS": "2"}
+    env = {
+        **os.environ,
+        **held_by,
+        "PYTHONPATH": str(REPO),
+        "TEST_NOTES": str(notes),
+        "TEST_SHUTDOWN_SECONDS": "2",
+        "TEST_HOLD_LOG_SECONDS": "0.5",
+    }
 
-    run = subprocess.Popen([sys.executable, "-m", "tests.run_small", str(tmp_path / "logs")], cwd=REPO, env=env)
+    def cpu_seconds(pid: int) -> float:
+        fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+        return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")  # user and system time
+
+    # Run in `tmp_path`, so the relative directory above is one a file is in the way of.
+    run = subprocess.Popen([sys.executable, "-m", "tests.run_small", str(tmp_path / "logs")], cwd=tmp_path, env=env)
     try:
         deadline = time.monotonic() + 90
         while not (notes / "solver-ran").exists():
             assert run.poll() is None and time.monotonic() < deadline, "the run never reached a model call"
             time.sleep(0.1)
-        # Held at its first model call: by a destination that cannot be written, or by an
-        # address there is no exporter for, which publishes nothing and so may not go on either.
+        # Held at its first model call. The hold waits; it does not spin.
+        time.sleep(0.5)
+        busy = cpu_seconds(run.pid)
         time.sleep(3)
         assert run.poll() is None and not (notes / "model-called").exists()
+        assert cpu_seconds(run.pid) - busy < 1
 
         # Ctrl-C ends it. The hold is a wait that can be cancelled, and the end of the run gives
         # the unwritten signals the shutdown time (two seconds here) and no more.
