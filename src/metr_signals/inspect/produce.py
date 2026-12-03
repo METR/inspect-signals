@@ -175,9 +175,10 @@ class SampleEvents:
     A `message` signal's `index` names that message within the sample, across attempts.
 
     Inspect reports an event when it is recorded and again when it changes. `signals` writes an
-    event's first report and its completion. A report in between (a model call gains its request
-    while still in progress) is held, and `unfinished` writes the last one held for an event that
-    never completed.
+    event's first report and its completion. A report in between (a model call's output arriving
+    as a stream) is held, and `unfinished` writes the last one held for an event that never
+    completed. The provider's own form of a request (`call`) comes with the completion: Inspect
+    has it only once the call returns.
 
     Each attempt at the sample is published whole: call `new_attempt` when one begins. A retry
     that resumes from a checkpoint starts with events the last attempt already recorded, under
