@@ -1,6 +1,6 @@
 # metr-signals
 
-Makes an Inspect run publish a signal for everything Inspect records, to files for now, and converts any `.eval` log to signals and back with nothing lost.
+Makes an Inspect run publish a signal for everything Inspect records, to files for now, and converts an `.eval` log to signals and back with nothing lost (a log written by Inspect 0.3.113 or later).
 
 A signal is a CloudEvents 1.0 event. Its attributes are defined in METR's [event spec](https://docs.google.com/document/d/1vBdi5TeEicJO2NdFirj_nPfSA5ME8WIBJi8RZinN8Dk/edit); what this package delivers is in [Inspect writes signals to files](https://docs.google.com/document/d/1H7o8T8VhAVExh0txhJzyekRH5cA-A68g3Au24qmdkWU/edit).
 
@@ -142,7 +142,7 @@ For a local directory the hook builds `BatchProcessor(Offload(DirectoryExporter,
 
 One difference from OpenTelemetry's batch processor: this one keeps a signal whose failure is retriable and exports it again every second, ahead of everything emitted after it, until it is written. OpenTelemetry's drops it. A signal the destination refuses is logged and dropped.
 
-Signals reach the exporter in the order they were emitted. Order at the destination is then the exporter's to keep. The directory's exporter fails a signal only together with every signal after it in the batch, so a stream is written in order. A destination that can fail one signal of a batch and take the ones after it (EventBridge answers for each entry) has them out of order, and its consumer orders a stream by `sequence`.
+Signals reach the exporter in the order they were emitted. Order at the destination is then the exporter's to keep. The directory's exporter fails a signal in a way worth retrying only together with every signal after it in the batch, so a stream is written in order. A destination that can fail one signal of a batch and take the ones after it (EventBridge answers for each entry) has them out of order, and its consumer orders a stream by `sequence`.
 
 ### The processor's lifecycle
 
@@ -171,7 +171,7 @@ stateDiagram-v2
 
 Every state leads to `Closed` and nothing leaves it. The states are a closed type in `processors.py` (`Ready | Retrying | Draining | Closed`), and `BatchProcessor`'s docstring has the full table of transitions.
 
-- **`shutdown(timeout)`** always ends: at the deadline if the destination is still down, and a second after it if the worker is inside a call to the exporter that does not return. When it returns, the exporter's own `shutdown` has run.
+- **`shutdown(timeout)`** always ends: at the deadline if the destination is still down, and a second after it if the worker is inside a call to the exporter that does not return. When it returns, the exporter's own `shutdown` has run, unless the worker is still inside that call.
 - **A second `shutdown`** changes nothing; the first deadline stands. The one exception is a drain that had no deadline, which takes the first one it is given.
 - **A program that exits without calling `shutdown`** gets five seconds at interpreter exit to write what is queued, as OpenTelemetry's and Sentry's SDKs do. A drain already under way keeps its own deadline, and each processor still open gets its time in turn.
 - **An exporter that raises**, where it should return failures, closes the processor at once. Kafka, OpenTelemetry and Sentry catch everything at the top of their worker loop and carry on; this one stops, and the hook then holds the run.
@@ -180,9 +180,9 @@ The shape comes from systems that do this in production: the states from gRPC's 
 
 ## What the hook does when signals cannot be written
 
-Inspect awaits a hook before every attempt at a model generation, retries included (`on_before_model_generate`). There the hook waits, for as long as it takes, until `force_flush()` says every signal emitted so far is written. It waits nowhere else.
+Inspect awaits a hook before every attempt at a model generation, retries included (`on_before_model_generate`). There the hook waits, for as long as it takes, until `force_flush()` says every signal emitted so far is written. A sample waits nowhere else; the end of the run waits up to 30 seconds (below).
 
-The hold is the one Inspect's own hard pause makes (`inspect ctl pause --now`, [design](https://github.com/METR/inspect_ai/blob/89dafbcb6af4a192307f13c8dca53cf1dbc5b1b0/design/ctl/pause-resume.md)): samples stop at their next model call, calls under way finish, held time is not working time, and the time limit keeps running.
+The hold works as Inspect's own hard pause does (`inspect ctl task pause --now`, [design](https://github.com/METR/inspect_ai/blob/89dafbcb6af4a192307f13c8dca53cf1dbc5b1b0/design/ctl/pause-resume.md)): samples stop at their next model call, calls under way finish, held time is not working time, and the time limit keeps running. The pause also holds provider-native compaction, which this hold does not.
 
 - When a model is called, every signal emitted before that wait began is written. The call's own signals (its messages and its in-progress event) are emitted after the wait, and the sample's next wait covers them.
 - A provider-native compaction request ([`Model.compact`](https://github.com/METR/inspect_ai/blob/89dafbcb6af4a192307f13c8dca53cf1dbc5b1b0/src/inspect_ai/model/_model.py#L1530), which Inspect's `CompactionNative` uses) is not held: Inspect makes it without awaiting the hook. The generation after it is held. Inspect's hard pause does hold it ([`wait_generate_dispatch`](https://github.com/METR/inspect_ai/blob/89dafbcb6af4a192307f13c8dca53cf1dbc5b1b0/src/inspect_ai/_control/pause.py#L620)).
