@@ -8,7 +8,7 @@ import io
 import json
 import re
 import uuid
-from collections.abc import Iterator, Sequence
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Protocol
 
@@ -83,27 +83,6 @@ class DirectoryExporter:
             self._file = None
 
 
-class DirectoryReader:
-    def __init__(self, directory: str | Path) -> None:
-        self.directory = Path(directory)
-
-    def signals(self) -> Iterator[Signal]:
-        """The directory's signals in the order they were written: files by name, lines in order.
-
-        A line that is not JSON is passed over: a killed exporter or a failed write leaves a line cut short,
-        and part of a JSON object is never JSON. A whole last line that lacks only its newline is read.
-        """
-        for path in sorted(self.directory.glob("*.jsonl")):
-            with path.open("rb") as file:
-                for line in file:
-                    if not line.strip():
-                        continue
-                    try:
-                        yield Signal.from_json(line)
-                    except (json.JSONDecodeError, UnicodeDecodeError):
-                        continue
-
-
 def _local_directory(address: str | Path) -> Path:
     path = str(address).removeprefix("file://")
     if not path or _SCHEME.match(path):
@@ -120,5 +99,18 @@ def open_exporter(address: str) -> Exporter:
 
 
 def read_signals(address: str | Path) -> list[Signal]:
-    """A local directory's signals, in the order they were written."""
-    return list(DirectoryReader(_local_directory(address)).signals())
+    """A local directory's signals: files in the order their exporters started, a file's lines in order.
+
+    A line that is not JSON is passed over: a killed exporter or a failed write leaves a line cut short,
+    and part of a JSON object is never JSON. A whole last line that lacks only its newline is read.
+    """
+    signals: list[Signal] = []
+    for path in sorted(_local_directory(address).glob("*.jsonl")):
+        with path.open("rb") as file:
+            for line in file:
+                if line.strip():
+                    try:
+                        signals.append(Signal.from_json(line))
+                    except (json.JSONDecodeError, UnicodeDecodeError):
+                        continue
+    return signals

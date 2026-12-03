@@ -12,10 +12,10 @@ from collections import Counter
 from pathlib import Path
 from typing import Any, TypedDict
 
-from inspect_ai.log import EvalLog, EvalSample, read_eval_log, read_eval_log_sample, read_eval_log_sample_summaries
+from inspect_ai.log import EvalLog, EvalSample, read_eval_log_sample, read_eval_log_sample_summaries
 
 from metr_signals.inspect.compare import differences
-from metr_signals.inspect.convert import final_events
+from metr_signals.inspect.convert import final_events, log_header
 from metr_signals.inspect.produce import InspectSignals, SampleEvents, jsonable_python, log_producer, name_of
 from metr_signals.signal import Signal, decode_data
 
@@ -75,7 +75,8 @@ def _paths(a: Any, b: Any) -> Counter[str]:
 
 
 def check_log(path: str | Path) -> LogCheck:
-    header = read_eval_log(str(path), header_only=True)
+    """The check of one `.eval` log. Raises `ValueError` for any other format."""
+    header = log_header(path)
     spec = header.eval
     signals = InspectSignals(log_producer(spec.eval_id), spec.run_id, spec.eval_set_id)
     tally = _Tally()
@@ -87,10 +88,7 @@ def check_log(path: str | Path) -> LogCheck:
     tally.through_json(signals.task_start(spec, header.plan))
     task_end = tally.through_json(signals.task_end(header))
     rebuilt_header = EvalLog.model_validate(decode_data(task_end.data)["log"])
-    header_paths = _paths(
-        jsonable_python(header.model_copy(update={"location": "", "etag": None})),
-        jsonable_python(rebuilt_header.model_copy(update={"location": ""})),
-    )
+    header_paths = _paths(jsonable_python(header), jsonable_python(rebuilt_header))
 
     for summary in read_eval_log_sample_summaries(str(path)):
         counts["samples"] += 1
