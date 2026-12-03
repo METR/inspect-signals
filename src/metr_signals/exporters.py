@@ -93,6 +93,7 @@ def open_exporter(address: str) -> Exporter:
     """Return the exporter for an address: a local directory, given as a path or a `file://` URL.
 
     Raise `NotImplementedError` for any other scheme (`s3://…`, `arn:…`) and for an empty address.
+    The exporter for the Signal Stream is https://linear.app/metrevals/issue/PLT-1487.
     """
     return DirectoryExporter(_local_directory(address))
 
