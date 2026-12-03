@@ -20,31 +20,28 @@ _LONE_SURROGATE = re.compile("[\ud800-\udfff]")
 
 
 class Signal(_signal_model.Signal):
-    """The attributes `signal.openapi.yaml` defines (`just generate` writes the model from it), and their JSON form."""
+    """The model generated from `signal.openapi.yaml`, with its JSON form."""
 
     def to_json(self) -> str:
-        """One line of strict JSON. Raises `ValueError` or `TypeError` if `data` holds what JSON cannot.
+        """Return the signal as one line of strict JSON.
 
-        Half of a surrogate pair on its own (a tool can return one) cannot be UTF-8, so a signal
-        holding one is written with `\\u` escapes.
+        Raise `ValueError` or `TypeError` if `data` holds a value JSON cannot represent.
         """
         attributes = self.model_dump(exclude_none=True)
         line = json.dumps(attributes, allow_nan=False, separators=(",", ":"), ensure_ascii=False)
+        # A tool can return a lone surrogate, which UTF-8 cannot encode. Write such a line with `\u` escapes.
         if _LONE_SURROGATE.search(line):
             line = json.dumps(attributes, allow_nan=False, separators=(",", ":"), ensure_ascii=True)
         return line
 
     @classmethod
     def from_json(cls, line: str | bytes) -> Signal:
-        # Python's parser, because pydantic's refuses the escape of half a surrogate pair.
+        # `json.loads` accepts the escape of a lone surrogate. pydantic's JSON parser rejects it.
         return cls.model_validate(json.loads(line))
 
 
 def encode_data(value: Any) -> Any:
-    """`value` as strict JSON can hold it: NaN and the infinities become `{"$numberDouble": "NaN"}`.
-
-    The form is MongoDB's Extended JSON. `decode_data` turns it back.
-    """
+    """Return `value` with NaN and the infinities replaced by `{"$numberDouble": "NaN"}`, MongoDB Extended JSON's form."""
     if isinstance(value, float) and not math.isfinite(value):
         return {_NUMBER_DOUBLE: "NaN" if math.isnan(value) else "Infinity" if value > 0 else "-Infinity"}
     if isinstance(value, dict):
@@ -55,6 +52,7 @@ def encode_data(value: Any) -> Any:
 
 
 def decode_data(value: Any) -> Any:
+    """Return `value` with each `{"$numberDouble": ...}` replaced by its float."""
     if isinstance(value, dict):
         number = value.get(_NUMBER_DOUBLE)
         if len(value) == 1 and isinstance(number, str) and number in _NON_FINITE:
@@ -66,14 +64,14 @@ def decode_data(value: Any) -> Any:
 
 
 class Producer:
-    """Mints the signals one producer sends in one run: a numbered stream for each `source`.
+    """Create signals for one producer, numbering them from 1 within each `source`.
 
-    `source_start` is the part of every `source` a credential can vouch for (a Hawk runner's is
-    `/runner/<job>/<run>`), and `job` is the Hawk job the signals belong to, if any.
+    `source_prefix` is the part of every `source` that the producer's credential vouches for
+    (`/runner/<job>/<run>` for a Hawk runner). `job` is the Hawk job the signals belong to, if any.
     """
 
-    def __init__(self, source_start: str, job: str | None = None) -> None:
-        self.source_start = source_start
+    def __init__(self, source_prefix: str, job: str | None = None) -> None:
+        self.source_prefix = source_prefix
         self.job = job
         self._sent: defaultdict[str, int] = defaultdict(int)
 
@@ -88,13 +86,14 @@ class Producer:
         dataschema: str | None = None,
         originid: str | None = None,
     ) -> Signal:
+        """Return the next signal of the stream `<source_prefix>/<stream>`."""
         if isinstance(time, datetime.datetime) and time.utcoffset() is None:
             raise ValueError("a signal's time needs a UTC offset: RFC 3339 has no local time")
-        source = f"{self.source_start}/{stream}"
+        source = f"{self.source_prefix}/{stream}"
         self._sent[source] += 1
         sequence = f"{self._sent[source]:010d}"
         return Signal(
-            # The same source and number always give the same id, so a signal written twice is one signal.
+            # The id is derived from source and sequence, so a signal written twice has one id.
             id=str(uuid.uuid5(_ID_NAMESPACE, f"{source}|{sequence}")),
             source=source,
             sequence=sequence,
