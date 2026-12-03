@@ -17,17 +17,17 @@
 
 ## Inspect's signals
 
-`metr_signals.inspect.signals_from_log(path)` is a finished `.eval` log as signals. Every type is `org.metr.inspect.<name>.v1`, and `data` is Inspect's own JSON for the object.
+`metr_signals.inspect.signals_from_log(path)` yields the signals of a finished `.eval` log. Every type is `org.metr.inspect.<name>.v1`. `metr_signals.inspect.produce` has a pydantic model for the `data` of each type that is not an Inspect event.
 
 | `<name>` | `data` | Stream |
 |---|---|---|
-| an Inspect event's name (`tool`, `model`, `score`, …) | the event; `originid` is Inspect's id for it | the sample's |
-| `message`, `call_message` | one message of the conversation, or of a raw request to the provider, with its `index` | the sample's |
-| `sample_attempt_start`, `sample_attempt_end` | the attempt number; at its end the error and whether Inspect will retry | the sample's |
+| an Inspect event's name (`tool`, `model`, `score`, …) | the event, as Inspect writes it; `originid` is Inspect's id for it | the sample's |
+| `message`, `call_message` | one message of the conversation, or of a raw provider request, with its `index` | the sample's |
+| `sample_attempt_start`, `sample_attempt_end` | the attempt number; the end adds the error and whether Inspect will retry | the sample's |
 | `sample_end` | the finished sample without its events | the sample's |
 | `task_start`, `task_end` | the eval spec and plan; the log's header | the task's |
 
-A model event does not repeat the conversation: each message is sent once, and the event's `input_refs` and `call.call_refs` are index ranges into the sample's `message` and `call_message` signals, as in an `.eval` file. It needs the Inspect build in [METR/inspect_ai#60](https://github.com/METR/inspect_ai/pull/60).
+Each conversation message is sent once. A `model` signal refers to its messages by index: its `input_refs` and `call.call_refs` are index ranges into the sample's `message` and `call_message` signals, as in an `.eval` file. The package needs the Inspect build in [METR/inspect_ai#60](https://github.com/METR/inspect_ai/pull/60).
 
 ## Develop
 
