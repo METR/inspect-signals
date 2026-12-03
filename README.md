@@ -29,6 +29,16 @@ Signals as METR's event spec defines them ([Event spec: every signal is a CloudE
 
 A model event does not repeat the conversation: each message is sent once, and the event's `input_refs` and `call.call_refs` are index ranges into the sample's `message` and `call_message` signals, as in an `.eval` file. It needs the Inspect build in [METR/inspect_ai#60](https://github.com/METR/inspect_ai/pull/60).
 
+## Signals back to a log
+
+`log_from_signals(signals)` rebuilds the log of the task the signals are about, and `logs_from_signals` one log for each task that has ended. A log turned into signals and back holds the same JSON as Inspect's own read and rewrite of it.
+
+- An event is written when it is recorded and again when it completes. The rebuilt log keeps the place of the first signal and the `data` of the last.
+- A sample's events are those of its last attempt. A task's samples are, for each sample id and epoch, the last that ended across the task's attempts.
+- A stream with a hole in `sequence` is refused. A stream that lost only its last signals has no hole, so a sample with no `sample_end` is refused too when its task ended with success. No other lost tail is caught.
+
+`metr_signals.inspect.compare` lists where two logs differ: `compare_meaning` as Inspect reads them, `compare_stored` as the JSON inside the files.
+
 ## Develop
 
 ```
