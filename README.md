@@ -46,8 +46,8 @@ metr-signals check <log.eval> [<log.eval> ...]
 metr-signals show [--follow] <directory>
 ```
 
-- `check` puts each sample of a log through signals, their JSON form, and back, and prints one line of JSON per log: counts, and the path of every field that differs. It prints no value from a log. It exits 1 if any sample differs or cannot be converted. A log from before Inspect 0.3.113 (July 2025) has events without ids and fails.
-- `show` prints a line per signal in the order written; with `--follow` it keeps printing as a run writes them.
+- `check` converts each sample of a log to signals, to JSON lines, and back. It prints one line of JSON per log: counts, and the path of each field that differs. It exits 1 if a log cannot be read, or a sample differs or cannot be converted. A log from before Inspect 0.3.113 (July 2025) fails, because its events have no ids.
+- `show` prints one line per signal, ordered by file name, then by line. With `--follow` it keeps printing as a run writes signals.
 
 ## Develop
 

@@ -1,28 +1,23 @@
-"""Check a finished log sample by sample: Inspect to signals to Inspect, with nothing lost.
-
-Made to run over many real logs. One sample is in memory at a time and nothing is written. Every
-signal goes through its JSON form on the way, as it would in a file or on the Signal Stream. The
-result holds counts and field paths only, never values from the log.
-"""
+"""Check that a finished log survives conversion to signals and back. The brief: https://docs.google.com/document/d/1H7o8T8VhAVExh0txhJzyekRH5cA-A68g3Au24qmdkWU/edit"""
 
 from __future__ import annotations
 
 import dataclasses
 from collections import Counter
 from pathlib import Path
-from typing import Any, TypedDict
+from typing import TypedDict
 
 import pydantic
-from inspect_ai.log import EvalLog, EvalSample, read_eval_log_sample, read_eval_log_sample_summaries
+from inspect_ai.log import read_eval_log_sample, read_eval_log_sample_summaries
+from pydantic import JsonValue
 
 from metr_signals.inspect.compare import differences
-from metr_signals.inspect.convert import final_events, log_header
-from metr_signals.inspect.produce import InspectSignals, SampleEvents, jsonable_python, log_producer, name_of
+from metr_signals.inspect.convert import log_header, sample_from_signals
+from metr_signals.inspect.produce import InspectSignals, SampleEvents, TaskEnd, jsonable_python, log_producer, name_of
 from metr_signals.signal import Signal, decode_data
 
-# What a sample that cannot be converted or rebuilt raises: bad or unexpected data in the log
-# (pydantic's ValidationError is a ValueError), or a field this code assumed and didn't find.
-CONVERSION_ERRORS = (ValueError, KeyError, TypeError, IndexError, AttributeError)
+# What a log or sample that cannot be converted raises. pydantic's `ValidationError` is a `ValueError`.
+CONVERSION_ERRORS = (ValueError,)
 
 
 class LogCheck(TypedDict):
@@ -44,7 +39,7 @@ class LogCheck(TypedDict):
 
 
 def passed(check: LogCheck) -> bool:
-    """Whether every sample of the log came back the same. A sample with no uuid cannot be a stream, so it counts against."""
+    """Return True if the header and every sample came back the same. A sample with no uuid counts as a failure."""
     return not (
         check["samples_that_differ"]
         or check["samples_that_failed"]
@@ -57,33 +52,36 @@ def passed(check: LogCheck) -> bool:
 class _Tally:
     signals: int = 0
     signal_bytes: int = 0
-    largest: int = 0
-    by_type: Counter[str] = dataclasses.field(default_factory=lambda: Counter[str]())
+    largest_signal_bytes: int = 0
+    signals_by_type: Counter[str] = dataclasses.field(default_factory=lambda: Counter[str]())
 
     def through_json(self, signal: Signal) -> Signal:
-        """Count the signal, and return it as a consumer gets it. `to_json` refuses what is not strict JSON."""
+        """Count the signal and return it parsed from its JSON line, as a consumer receives it."""
         line = signal.to_json()
         size = len(line.encode())
         self.signals += 1
         self.signal_bytes += size
-        self.largest = max(self.largest, size)
-        self.by_type[name_of(signal)] += 1
+        self.largest_signal_bytes = max(self.largest_signal_bytes, size)
+        self.signals_by_type[name_of(signal)] += 1
         return Signal.from_json(line)
 
 
-def _paths(a: Any, b: Any) -> Counter[str]:
-    return Counter(path for path, _, _ in differences(a, b))
+def _paths(original: dict[str, JsonValue], rebuilt: dict[str, JsonValue]) -> Counter[str]:
+    return Counter(difference.path for difference in differences(original, rebuilt))
 
 
 def reason(error: BaseException) -> str:
-    """Why a log or a sample failed, in a line that holds no value from the log: pydantic's own message quotes its input."""
+    """Return one line that says why a log or sample failed. pydantic's own message quotes values, so leave it out."""
     if isinstance(error, pydantic.ValidationError):
         return f"ValidationError: {error.error_count()} in {error.title}"
     return f"{type(error).__name__}: {str(error).partition('\n')[0][:120]}"
 
 
 def check_log(path: str | Path) -> LogCheck:
-    """The check of one `.eval` log. Raises `ValueError` for any other format."""
+    """Convert an `.eval` log to signals and back, one sample at a time, and return what differs.
+
+    The result holds counts and field paths. Raise `ValueError` for any other log format.
+    """
     header = log_header(path)
     spec = header.eval
     signals = InspectSignals(log_producer(spec.eval_id), spec.run_id, spec.eval_set_id)
@@ -95,7 +93,7 @@ def check_log(path: str | Path) -> LogCheck:
 
     tally.through_json(signals.task_start(spec, header.plan))
     task_end = tally.through_json(signals.task_end(header))
-    rebuilt_header = EvalLog.model_validate(decode_data(task_end.data)["log"])
+    rebuilt_header = TaskEnd.model_validate(decode_data(task_end.data or {})).log
     header_paths = _paths(jsonable_python(header), jsonable_python(rebuilt_header))
 
     for summary in read_eval_log_sample_summaries(str(path)):
@@ -107,12 +105,10 @@ def check_log(path: str | Path) -> LogCheck:
                 continue
             events = SampleEvents(signals, sample.uuid)
             stream = [tally.through_json(s) for event in sample.events for s in events.signals(event)]
-            end = tally.through_json(signals.sample_end(spec.eval_id, sample))
-            ended: dict[str, Any] = decode_data(end.data)["sample"]
-            rebuilt = EvalSample.model_validate({**ended, "events": final_events([*stream, end])})
-            original: dict[str, Any] = jsonable_python(sample)
-            fields_seen.update(key for key, value in original.items() if value not in (None, [], {}))
-            paths = _paths(original, jsonable_python(rebuilt))
+            stream.append(tally.through_json(signals.sample_end(spec.eval_id, sample)))
+            original = jsonable_python(sample)
+            fields_seen.update(field for field, value in original.items() if value not in (None, [], {}))
+            paths = _paths(original, jsonable_python(sample_from_signals(stream)))
         except CONVERSION_ERRORS as error:
             counts["failed"] += 1
             errors[reason(error)] += 1
@@ -131,8 +127,8 @@ def check_log(path: str | Path) -> LogCheck:
         samples_that_failed=counts["failed"],
         signals=tally.signals,
         signal_bytes=tally.signal_bytes,
-        largest_signal_bytes=tally.largest,
-        signals_by_type=dict(tally.by_type),
+        largest_signal_bytes=tally.largest_signal_bytes,
+        signals_by_type=dict(tally.signals_by_type),
         header_differing_paths=dict(header_paths),
         differing_paths=dict(differing),
         errors=dict(errors),

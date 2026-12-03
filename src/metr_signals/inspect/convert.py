@@ -194,3 +194,11 @@ def _task_log(task: list[Signal], ended_by_eval_id: dict[str, list[_Ended]]) -> 
 def _with_events(sample: _EndedSample, stream: list[Signal]) -> EvalSample:
     # Validate the sample together with its events: Inspect resolves a timeline's event ids against them.
     return EvalSample.model_validate({**sample.model_dump(), "events": final_events(stream)})
+
+
+def sample_from_signals(signals: list[Signal]) -> EvalSample:
+    """Return the sample that a sample's stream rebuilds. Raise `ValueError` if the stream has no `sample_end`."""
+    ends = _parsed(signals, _SampleEndRead)
+    if not ends:
+        raise ValueError(f"{signals[0].subject} has no sample_end")
+    return _with_events(ends[0].sample, signals)
