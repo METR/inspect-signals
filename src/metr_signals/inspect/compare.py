@@ -11,7 +11,15 @@ from inspect_ai.log import read_eval_log
 
 from metr_signals.inspect.produce import jsonable_python
 
-MISSING = "<missing>"
+
+class _Missing:
+    """Stands for a key one side lacks. An object of its own, so no value a log holds can equal it."""
+
+    def __repr__(self) -> str:
+        return "<missing>"
+
+
+MISSING = _Missing()
 
 
 class Differing(TypedDict):

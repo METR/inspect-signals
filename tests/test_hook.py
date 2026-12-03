@@ -34,6 +34,12 @@ def the_hook_does_not_make_inspect_read_a_log_inside_its_event_loop() -> Iterato
     assert not inspect_async._initialised_nest_asyncio
 
 
+@pytest.fixture(autouse=True)
+def settings_come_from_the_test_not_the_callers_shell(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("INSPECT_TRANSCRIPT_BOUNDED", "METR_SIGNALS_JOB"):
+        monkeypatch.delenv(name, raising=False)
+
+
 def rebuilds(directory: Path, log: EvalLog, tmp_path: Path) -> bool:
     """Whether the directory's signals alone rebuild `log`. A stream with a hole is refused on the way."""
     write_eval_log(log_from_signals(read_signals(directory)), str(tmp_path / "rebuilt.eval"))
