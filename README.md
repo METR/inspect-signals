@@ -63,9 +63,9 @@ A model call is three signals because Inspect reports a finished call twice: onc
 
 A directory holds JSON Lines files, one file per run, one signal per line of at most 1 MB. A signal that would be longer has its `data` in `data/<sha256>.json` and carries `dataref` and `datasha256` in its place; reading the directory puts the `data` back. When the eval's `log_images` is off, Inspect keeps images out of its log and the hook keeps them out of signals.
 
-## How Inspect fills the spec's attributes
+## How Inspect fills a signal
 
-| Attribute | Value |
+| Attribute, or `data` | Value |
 |---|---|
 | `source` | `/runner/<job>/<run id>/sample/<sample uuid>` or `…/task/<task id>` under a Hawk job; `/inspect/<run id>/…` without one; `/log/<eval id>/…` for a finished log being converted. |
 | `type` | `org.metr.inspect.<name>.v1` |
@@ -180,7 +180,7 @@ The shape comes from systems that do this in production: the states from gRPC's 
 
 ## What the hook does when signals cannot be written
 
-Inspect awaits a hook before every attempt at a model generation, retries included (`on_before_model_generate`). There the hook awaits `force_flush()` with no timeout. It waits nowhere else.
+Inspect awaits a hook before every attempt at a model generation, retries included (`on_before_model_generate`). There the hook waits, for as long as it takes, until `force_flush()` says every signal emitted so far is written. It waits nowhere else.
 
 The hold is the one Inspect's own hard pause makes (`inspect ctl pause --now`, [design](https://github.com/METR/inspect_ai/blob/89dafbcb6af4a192307f13c8dca53cf1dbc5b1b0/design/ctl/pause-resume.md)): samples stop at their next model call, calls under way finish, held time is not working time, and the time limit keeps running.
 
@@ -235,9 +235,9 @@ Each test in `tests/test_signals.py` runs a scripted eval (no provider is called
 
 Also run, outside the test suite:
 
-- `metr-signals check`'s round trip over the 10,237 most recent production samples (2026-12-02; 2,296 log files from 279 eval sets, 11.2 million signals, the largest 46 MB, two of the logs 1.5 GB each): none differed and none failed. This ran on commit `918a6f4`; the commit after it changed only the hook, the processor and which addresses have an exporter, none of which the check uses.
-- Three live runs against real providers with the hook on (2026-12-02, on this code): a lead agent with a hand-off sub-agent, a sub-agent as a tool and parallel tool calls, on Claude Haiku 4.5 and on GPT-5 mini, and Claude Code through the sandbox bridge with Hawk's bounded-transcript setting. Each rebuilt log was the same as Inspect's, and every tool call and model call had a first signal written while it was in progress. Inspect awaited the hook once for every model call in all three (12, 10 and 4 calls), Claude Code's through the bridge included, so that is where a bridge agent is held too.
-- Two of those runs again with the destination down for 15 seconds from the run's third model call: the Haiku agents, and Claude Code through the bridge. No model call began during the outage after the one that started it (8 and 1 began after it, the first of them 15.0 seconds after the outage began), no model was called with an earlier signal unwritten, no signal was lost, and each rebuilt log was the same as Inspect's. The record of every sample that was held says so (3 of 3, and 1 of 2: Claude Code's other sample made no call after the outage began).
+- `metr-signals check`'s round trip over the 10,237 most recent production samples (2026-12-02; 2,296 log files from 279 eval sets, 11.2 million signals, the largest 46 MB, two of the logs 1.5 GB each): none differed and none failed. This ran on commit `918a6f4`. The commits after it changed the hook, the processor and which addresses have an exporter, none of which the check uses, and renamed terms throughout.
+- Three live runs against real providers with the hook on (2026-12-03, on this code): a lead agent with a hand-off sub-agent, a sub-agent as a tool and parallel tool calls, on Claude Haiku 4.5 and on GPT-5 mini, and Claude Code through the sandbox bridge with Hawk's bounded-transcript setting. Each rebuilt log was the same as Inspect's, and every tool call and model call had a first signal written while it was in progress. Spyglass shows the same page for a run as Inspect logged it and as rebuilt from its signals. Inspect awaited the hook once for every model call in all three (11, 10 and 4 calls), Claude Code's through the bridge included, so that is where a bridge agent is held too.
+- Two of those runs again with the destination down for 15 seconds from the run's third model call: the Haiku agents, and Claude Code through the bridge. No model call began during the outage after the one that started it (10 and 1 began after it, the first of them 15.0 and 15.1 seconds after the outage began), no model was called with an earlier signal unwritten, no signal was lost, and each rebuilt log was the same as Inspect's. The record of every sample that was held says so (3 of 3, and 1 of 2: Claude Code's other sample made no call after the outage began).
 
 ## Not done
 
