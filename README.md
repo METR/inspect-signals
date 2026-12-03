@@ -13,7 +13,7 @@ Signals as METR's event spec defines them ([Event spec: every signal is a CloudE
 
 - `Exporter` is OpenTelemetry's interface of that name. `export(signals)` blocks until the destination has answered, and returns a `Failure` for each signal the destination does not have: `retriable` when sending it again could work, a refusal otherwise.
 - `open_exporter(address)` is the exporter for an address. The only kind so far is a local directory, as a path or a `file://` URL: `DirectoryExporter` appends to a JSON Lines file there, a line per signal and a file per exporter.
-- `read_signals(address)` is a directory's signals in the order they were written.
+- `read_signals(address)` is a directory's signals: files in the order their exporters started, a file's lines in order.
 
 ## Inspect's signals
 
@@ -35,9 +35,9 @@ A model event does not repeat the conversation: each message is sent once, and t
 
 - An event is written when it is recorded and again when it completes. The rebuilt log keeps the place of the first signal and the `data` of the last.
 - A sample's events are those of its last attempt. A task's samples are, for each sample id and epoch, the last that ended across the task's attempts.
-- A stream with a hole in `sequence` is refused. A stream that lost only its last signals has no hole, so a sample with no `sample_end` is refused too when its task ended with success. No other lost tail is caught.
+- A stream with a hole in `sequence` is refused, and so is a sample whose signals come from more than one stream. A stream that lost only its last signals has no hole: that cannot be seen from the signals, and a sample whose `sample_end` was lost is left out of the log.
 
-`metr_signals.inspect.compare` lists where two logs differ: `compare_meaning` as Inspect reads them, `compare_stored` as the JSON inside the files.
+`metr_signals.inspect.compare.compare_meaning` lists where two logs differ as Inspect reads them.
 
 ## Develop
 
