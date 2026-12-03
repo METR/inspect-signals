@@ -7,7 +7,7 @@ requires-python = ">=3.13"
 dependencies = ["inspect-ai>=0.3.292", "pydantic>=2.9"]
 
 [dependency-groups]
-dev = ["pytest>=8", "ruff>=0.8", "basedpyright>=1.20"]
+dev = ["pytest>=8", "ruff>=0.8", "basedpyright>=1.20", "datamodel-code-generator[ruff]>=0.100"]
 
 [build-system]
 requires = ["hatchling"]
@@ -19,6 +19,22 @@ packages = ["src/metr_signals"]
 # The Inspect build Hawk pins (hawk/pyproject.toml), so the tests run on what a runner runs.
 [tool.uv.sources]
 inspect-ai = { url = "https://github.com/METR/inspect_ai/releases/download/hawk-wheels/20261127155317-89dafbcb6af4/inspect_ai-0.3.293.dev19%2Bg89dafbcb6-py3-none-any.whl" }
+
+[tool.datamodel-codegen]
+input = "src/metr_signals/signal.openapi.yaml"
+input-file-type = "openapi"
+output = "src/metr_signals/_signal_model.py"
+output-model-type = "pydantic_v2.BaseModel"
+target-python-version = "3.13"
+use-annotated = true
+field-constraints = true
+use-union-operator = true
+use-standard-collections = true
+enable-faux-immutability = true
+use-default = true
+enum-field-as-literal = "all"
+disable-timestamp = true
+formatters = ["ruff-format", "ruff-check"]
 
 [tool.ruff]
 line-length = 120
