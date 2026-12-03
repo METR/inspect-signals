@@ -187,9 +187,10 @@ def _task_log(task: list[Signal], ended_by_eval_id: dict[str, list[_Ended]]) -> 
         for ended in ended_by_eval_id.get(start.eval_id, []):
             latest[(ended.sample.id, ended.sample.epoch)] = ended
     log = _parsed(task, TaskEnd)[-1].log
-    # Validate each sample together with its events: Inspect resolves a timeline's event ids against them.
-    log.samples = [
-        EvalSample.model_validate({**ended.sample.model_dump(), "events": final_events(ended.stream)})
-        for ended in latest.values()
-    ]
+    log.samples = [_with_events(ended.sample, ended.stream) for ended in latest.values()]
     return log
+
+
+def _with_events(sample: _EndedSample, stream: list[Signal]) -> EvalSample:
+    # Validate the sample together with its events: Inspect resolves a timeline's event ids against them.
+    return EvalSample.model_validate({**sample.model_dump(), "events": final_events(stream)})
