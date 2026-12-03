@@ -1,7 +1,7 @@
 From 35e5d4ba2cbaaaec16a07f678cdc3fd69b015003 Mon Sep 17 00:00:00 2001
 From: Panda Kumar-Smith <panda@metr.org>
 Date: Wed, 2 Dec 2026 20:37:57 +0000
-Subject: [PATCH] feat: let a package subscribe to a transcript and number
+Subject: [PATCH 1/2] feat: let a package subscribe to a transcript and number
  messages as Inspect does
 
 Transcript.subscribe() is the change in UKGovernmentBEIS/inspect_ai#5537, applied
@@ -146,6 +146,186 @@ index a58a56d53..63d310a71 100644
 +    condensed = event.call
 +    assert condensed is not None and condensed is not raw_call
 +    assert long_text not in json.dumps(condensed.request)
+-- 
+2.43.0
+
+
+From eaf4a93c837d278748ee4192187e254cfdc6a480 Mon Sep 17 00:00:00 2001
+From: Panda Kumar-Smith <panda@metr.org>
+Date: Thu, 3 Dec 2026 04:57:30 +0000
+Subject: [PATCH 2/2] feat: stop the clock of time limits for a block with
+ suspend_time_limit()
+
+A sample held because its monitoring cannot be written should not use up
+its time limit while it waits. suspend_working_limit() already keeps such
+time out of the working limit; this does the same for time_limit(): the
+deadlines of the limits in force move later by the time spent in the block.
+
+Local prototype commit for the METR signals work; not pushed.
+
+Co-Authored-By: Claude Fable 5 <noreply@anthropic.com>
+---
+ src/inspect_ai/util/__init__.py |  2 ++
+ src/inspect_ai/util/_limit.py   | 63 +++++++++++++++++++++++++++++++++
+ tests/util/test_limit_time.py   | 44 ++++++++++++++++++++++-
+ 3 files changed, 108 insertions(+), 1 deletion(-)
+
+diff --git a/src/inspect_ai/util/__init__.py b/src/inspect_ai/util/__init__.py
+index dd7a11ed8..809f542fb 100644
+--- a/src/inspect_ai/util/__init__.py
++++ b/src/inspect_ai/util/__init__.py
+@@ -28,6 +28,7 @@ from inspect_ai.util._limit import (
+     sample_limits,
+     suspend_cost_limit,
+     suspend_limits,
++    suspend_time_limit,
+     suspend_token_limit,
+     suspend_turn_limit,
+     suspend_working_limit,
+@@ -200,6 +201,7 @@ __all__ = [
+     "cost_limit",
+     "suspend_cost_limit",
+     "suspend_limits",
++    "suspend_time_limit",
+     "suspend_token_limit",
+     "suspend_turn_limit",
+     "suspend_working_limit",
+diff --git a/src/inspect_ai/util/_limit.py b/src/inspect_ai/util/_limit.py
+index 8469c72f3..0e2f20131 100644
+--- a/src/inspect_ai/util/_limit.py
++++ b/src/inspect_ai/util/_limit.py
+@@ -907,6 +907,40 @@ def time_limit(limit: float | None) -> _TimeLimit:
+     return _TimeLimit(limit)
+ 
+ 
++@contextmanager
++def suspend_time_limit() -> Iterator[None]:
++    """Stop the clock of every time limit in force for a block of code.
++
++    The time spent inside the block is not charged to the `time_limit()`s the
++    calling code runs under, the sample's included: their deadlines move later
++    by that long, and they cannot fire while the block is open.
++
++    Useful for time the sample can do nothing with, such as a hold while its
++    monitoring cannot be written. Use `suspend_working_limit()` as well to keep
++    the same time out of the working limit.
++
++    When several tasks of a sample are inside such a block at once, a limit
++    they share stays stopped until the last of them leaves.
++
++    Example:
++        with suspend_time_limit(), suspend_working_limit():
++            # time spent here is charged to neither limit
++            await wait_for_destination()
++    """
++    nodes: list[_TimeLimit] = []
++    node = time_limit_tree.get()
++    while node is not None:
++        nodes.append(node)
++        node = node.parent
++    for node in nodes:
++        node._suspend()
++    try:
++        yield
++    finally:
++        for node in nodes:
++            node._resume()
++
++
+ def working_limit(limit: float | None) -> _WorkingLimit:
+     """Limits the working time which can elapse.
+ 
+@@ -1461,6 +1495,35 @@ class _TimeLimit(Limit, _Node):
+         # scoring-only checkpoint resume (a normal resume backdates
+         # _start_time instead, so the deadline charges the prior attempt too)
+         self._prior_elapsed: float = 0.0
++        # open `suspend_time_limit()` blocks, and when the first of them opened
++        self._suspensions: int = 0
++        self._suspended_at: float = 0.0
++
++    def _suspend(self) -> None:
++        """Stop the clock: no deadline while a `suspend_time_limit()` block is open."""
++        if self._start_time is None or self._end_time is not None:
++            return
++        if self._suspensions == 0:
++            self._suspended_at = anyio.current_time()
++            # a fired deadline is never rescinded (see _refresh_deadline)
++            if not self._cancel_scope.cancel_called:
++                self._cancel_scope.deadline = math.inf
++        self._suspensions += 1
++
++    def _resume(self) -> None:
++        """Restart the clock, later by the time the last open block held it."""
++        if self._suspensions == 0:
++            return
++        self._suspensions -= 1
++        if (
++            self._suspensions > 0
++            or self._start_time is None
++            or self._end_time is not None
++        ):
++            return
++        # usage and the deadline are both measured from _start_time
++        self._start_time += anyio.current_time() - self._suspended_at
++        self._refresh_deadline()
+ 
+     def __enter__(self) -> Limit:
+         super()._check_reuse()
+diff --git a/tests/util/test_limit_time.py b/tests/util/test_limit_time.py
+index cb37db13c..be7712ff1 100644
+--- a/tests/util/test_limit_time.py
++++ b/tests/util/test_limit_time.py
+@@ -1,7 +1,49 @@
+ import anyio
+ import pytest
+ 
+-from inspect_ai.util._limit import LimitExceededError, time_limit
++from inspect_ai.util._limit import (
++    LimitExceededError,
++    suspend_time_limit,
++    time_limit,
++)
++
++
++@pytest.mark.anyio
++async def test_time_in_a_suspended_block_is_not_charged() -> None:
++    with time_limit(0.3) as limit:
++        with suspend_time_limit():
++            await anyio.sleep(0.6)
++        assert limit.usage < 0.3
++
++
++@pytest.mark.anyio
++async def test_limit_runs_on_after_a_suspended_block() -> None:
++    started = anyio.current_time()
++    with pytest.raises(LimitExceededError):
++        with time_limit(0.3):
++            with suspend_time_limit():
++                await anyio.sleep(0.4)
++            await anyio.sleep(5)
++    # the 0.3 seconds are counted from the end of the block, not from the start
++    assert 0.65 <= anyio.current_time() - started < 2
++
++
++@pytest.mark.anyio
++async def test_limit_shared_by_two_tasks_stays_stopped_until_both_leave() -> None:
++    async def hold(seconds: float) -> None:
++        with suspend_time_limit():
++            await anyio.sleep(seconds)
++
++    with time_limit(0.3):
++        async with anyio.create_task_group() as tg:
++            tg.start_soon(hold, 0.2)
++            tg.start_soon(hold, 0.6)
++
++
++@pytest.mark.anyio
++async def test_suspend_outside_any_time_limit_does_nothing() -> None:
++    with suspend_time_limit():
++        await anyio.sleep(0)
+ 
+ 
+ def test_validates_limit_parameter() -> None:
 -- 
 2.43.0
 

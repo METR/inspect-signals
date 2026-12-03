@@ -4,25 +4,27 @@
                 force_flush() returns once every signal emitted before the call is written
                 shutdown()
 
-The interface is OpenTelemetry's, with one difference in what stands behind it: a processor here
-loses nothing it can still send. A signal whose export failed with a retriable failure is kept
-and exported again until it is written. OpenTelemetry's processors drop it, which for telemetry
-is right and for monitoring is a gap.
+The interface is OpenTelemetry's. `BatchProcessor` is its batch processor, a queue and one
+worker thread between `emit` and an exporter, with one difference: it loses nothing it can
+still send. A signal whose export failed with a retriable failure stays in the queue and is
+exported again until it is written. OpenTelemetry's drops it, which for telemetry is right and
+for monitoring is a gap.
 
-This module ships `SimpleProcessor`, which exports inside `emit`. A network destination needs a
-queue and a thread between `emit` and `export` (OpenTelemetry's batch processor); that one
-comes with the bus.
+The worker's lifecycle is a state machine, written out in `BatchProcessor`.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import logging
+import threading
 import time
+from collections import deque
 from typing import Protocol
 
 import anyio
 
-from metr_signals.exporters import Exporter, open_exporter
+from metr_signals.exporters import Exporter, Failure, open_exporter
 from metr_signals.signal import Signal
 
 logger = logging.getLogger(__name__)
@@ -30,119 +32,243 @@ logger = logging.getLogger(__name__)
 
 class Processor(Protocol):
     def emit(self, signal: Signal) -> None:
-        """Take a signal. Called where the publisher cannot wait, so it never waits on a slow destination."""
+        """Take a signal. Called where the publisher cannot wait, so it never waits on the destination."""
         ...
 
     async def force_flush(self, timeout: float | None = None) -> bool:
         """Wait until every signal emitted before this call is written (or was refused).
 
-        Returns False if that has not happened within `timeout` seconds. With no timeout it
-        waits for as long as it takes.
+        Returns False if that has not happened within `timeout` seconds, or cannot happen
+        because the processor has shut down. With no timeout it waits for as long as it takes.
         """
         ...
 
     async def shutdown(self, timeout: float | None = None) -> bool:
-        """`force_flush`, then close the destination. False if signals were still unwritten and are lost."""
+        """Write what is left, for at most `timeout` seconds, then close the destination.
+
+        Returns False if signals were still unwritten when the time ran out. They are lost.
+        """
         ...
 
 
-class SimpleProcessor:
-    """Exports inside `emit`: for a destination as quick as a local file.
+@dataclasses.dataclass(frozen=True)
+class Ready:
+    """The destination took the last export. What is queued is exported at once."""
 
-    When an export fails with a retriable failure, the signal stays here, ahead of every signal
-    emitted after it. The lot is exported again by the next `emit` that comes `retry_after`
-    seconds or more after the failure, and once every `retry_after` seconds by a `force_flush`
-    that is waiting. Nothing here runs on its own, so with no signal emitted and no
-    `force_flush` waiting, nothing is exported again. A signal the destination refuses is dropped.
 
-    `force_flush` and `shutdown` do the logging, never `emit`: a warning when signals start
-    going unwritten and every `log_every` seconds while they are (how many, for how long, the
-    destination's last error), one when they are written again, and an error for refusals.
-    Under Inspect `emit` runs inside the function Inspect calls with each event, and a warning
-    logged there becomes an event Inspect does not report to that function.
+@dataclasses.dataclass(frozen=True)
+class Retrying:
+    """The last export left retriable failures. They are at the head of the queue, and the
+    worker exports the queue again at `retry_at`."""
+
+    since: float
+    retry_at: float
+    reason: str
+
+
+@dataclasses.dataclass(frozen=True)
+class Draining:
+    """`shutdown` was called. No signal is taken. The worker exports what is queued, again at
+    `retry_at` after a failure, until the queue is empty or `deadline` passes."""
+
+    deadline: float | None
+    retry_at: float = 0.0
+
+
+@dataclasses.dataclass(frozen=True)
+class Closed:
+    """The end. The worker has stopped and the destination is closed. `lost` signals were
+    never written: 0 unless the deadline passed or the exporter broke."""
+
+    lost: int
+
+
+State = Ready | Retrying | Draining | Closed
+
+
+class BatchProcessor:
+    """A queue and one worker thread between `emit` and `exporter`.
+
+    The thread is the only caller of the exporter, so an export never runs on the publisher's
+    event loop and never overlaps another. It wakes when a signal is emitted and when a time
+    it is waiting for comes (the next retry, the shutdown deadline); nothing has to call in
+    for a retry to happen.
+
+        state      event                                next state          the worker
+        Ready      a signal is emitted                  Ready               exports the queue
+        Ready      an export leaves retriable failures  Retrying            waits `retry_after` seconds
+        Retrying   `retry_at` comes                     Retrying or Ready   exports the queue again
+        Ready,     shutdown(timeout)                    Draining            exports what is queued,
+        Retrying                                                            retrying as before
+        Draining   the queue is empty                   Closed(lost=0)      closes the exporter, stops
+        Draining   `deadline` passes                    Closed(lost=n)      the same
+        any        the exporter raises                  Closed(lost=n)      the same
+
+    Every state leads to `Closed`, and `Closed` leads nowhere. A signal emitted in `Draining` or
+    `Closed` is not taken, and is counted with the lost.
     """
 
     def __init__(self, exporter: Exporter, retry_after: float = 1.0, log_every: float = 60.0) -> None:
         self.exporter = exporter
         self.retry_after = retry_after
         self.log_every = log_every
-        self._unwritten: list[Signal] = []  # in the order emitted
-        self._failed_at = 0.0  # when an export last failed
-        self._failing_since: float | None = None
-        self._warned_at: float | None = None
-        self._refused = 0  # since refusals were last reported
-        self._last_refusal = ""
-        self._refusals_said_at: float | None = None
-        self._to_say: list[tuple[int, str]] = []
+        self._state: State = Ready()
+        # Each signal with the number `emit` gave it, lowest first: one exported again keeps its number.
+        self._queue: deque[tuple[int, Signal]] = deque()
+        self._next = 0
+        self._not_taken = 0  # emitted after shutdown began
+        self._warned_at = 0.0
+        self._to_say: list[tuple[int, str]] = []  # logged by the worker once it has let go of the lock
+        self._changed = threading.Condition()
+        self._thread = threading.Thread(target=self._work, name="metr-signals", daemon=True)
+        self._thread.start()
+
+    @property
+    def state(self) -> State:
+        return self._state
 
     def emit(self, signal: Signal) -> None:
-        self._unwritten.append(signal)
-        if len(self._unwritten) == 1 or time.monotonic() - self._failed_at >= self.retry_after:
-            self._export()
+        with self._changed:
+            match self._state:
+                case Ready() | Retrying():
+                    self._queue.append((self._next, signal))
+                    self._next += 1
+                    self._changed.notify_all()
+                case Draining() | Closed():
+                    self._not_taken += 1
 
     async def force_flush(self, timeout: float | None = None) -> bool:
+        with self._changed:
+            target = self._next
         deadline = None if timeout is None else time.monotonic() + timeout
+        pause = 0.001
         while True:
-            self._say()
-            if not self._unwritten:
-                return True
-            now = time.monotonic()
-            again_at = self._failed_at + self.retry_after
-            if now >= again_at:
-                self._export()
-            elif deadline is not None and now >= deadline:
+            with self._changed:
+                if not self._queue or self._queue[0][0] >= target:
+                    return True
+                if isinstance(self._state, Closed):
+                    return False
+            if deadline is not None and time.monotonic() >= deadline:
                 return False
-            else:
-                await anyio.sleep(min(again_at, deadline or again_at) - now)
+            # Polls, so that a wait holds no thread: every sample of a run can be waiting here at once.
+            await anyio.sleep(pause)
+            pause = min(2 * pause, 0.05)
 
     async def shutdown(self, timeout: float | None = None) -> bool:
-        written = await self.force_flush(timeout)
-        if not written:
-            logger.error("%d signal(s) were still unwritten at shutdown and are lost", len(self._unwritten))
-        self.exporter.shutdown()
-        return written
+        deadline = None if timeout is None else time.monotonic() + timeout
+        with self._changed:
+            match self._state:
+                case Ready():
+                    self._state = Draining(deadline)
+                case Retrying(retry_at=retry_at):
+                    self._state = Draining(deadline, retry_at)
+                case Draining() | Closed():
+                    pass
+            self._changed.notify_all()
+        while True:
+            with self._changed:
+                if isinstance(self._state, Closed):
+                    return self._state.lost == 0
+            await anyio.sleep(0.005)
 
-    def _export(self) -> None:
-        failures = self.exporter.export(self._unwritten)
+    def _work(self) -> None:
+        try:
+            while (batch := self._next_batch()) is not None:
+                self._say()
+                failures = self.exporter.export([signal for _, signal in batch])
+                self._exported(batch, failures)
+                self._say()
+        finally:
+            with self._changed:
+                if not isinstance(self._state, Closed):
+                    # Only an exporter that raised gets here: it may return failures, never raise.
+                    self._close(lost=len(self._queue))
+                self._changed.notify_all()
+            self._say()
+            self.exporter.shutdown()
+
+    def _next_batch(self) -> list[tuple[int, Signal]] | None:
+        """Wait until there is something to export and it is time to. None once the state is `Closed`."""
+        with self._changed:
+            while True:
+                now = time.monotonic()
+                match self._state:
+                    case Ready():
+                        if self._queue:
+                            return list(self._queue)
+                        wake_at = None
+                    case Retrying(since=since, retry_at=retry_at, reason=reason):
+                        if now >= retry_at:
+                            if now - self._warned_at >= self.log_every:
+                                self._warned_at = now
+                                waited = now - since
+                                self._warn(
+                                    f"{len(self._queue)} signal(s) not written for {waited:.0f} seconds: {reason}"
+                                )
+                            return list(self._queue)
+                        wake_at = retry_at
+                    case Draining(deadline=deadline, retry_at=retry_at):
+                        if not self._queue:
+                            self._close(lost=0)
+                            return None
+                        if deadline is not None and now >= deadline:
+                            self._close(lost=len(self._queue))
+                            return None
+                        if now >= retry_at:
+                            return list(self._queue)
+                        wake_at = retry_at if deadline is None else min(retry_at, deadline)
+                    case Closed():
+                        return None
+                self._changed.wait(None if wake_at is None else max(0.0, wake_at - now))
+
+    def _exported(self, batch: list[tuple[int, Signal]], failures: list[Failure]) -> None:
+        """Take what was written or refused out of the queue, and move to the next state."""
         again = {failure.signal.id: failure.reason for failure in failures if failure.retriable}
         refused = [failure for failure in failures if not failure.retriable]
-        self._unwritten = [signal for signal in self._unwritten if signal.id in again]
+        reason = next(iter(again.values()), "")
         now = time.monotonic()
-
-        if again:
-            self._failed_at = now
-            if self._failing_since is None:
-                self._failing_since, self._warned_at = now, None
-            if self._warned_at is None or now - self._warned_at >= self.log_every:
-                self._warned_at = now
-                waited, reason = now - self._failing_since, next(iter(again.values()))
+        with self._changed:
+            for _ in batch:
+                self._queue.popleft()
+            self._queue.extendleft(reversed([entry for entry in batch if entry[1].id in again]))
+            match self._state:
+                case Ready() if again:
+                    self._state = Retrying(since=now, retry_at=now + self.retry_after, reason=reason)
+                    self._warned_at = now
+                    self._warn(f"{len(again)} signal(s) not written, trying again: {reason}")
+                case Retrying(since=since) if again:
+                    self._state = Retrying(since=since, retry_at=now + self.retry_after, reason=reason)
+                case Retrying(since=since):
+                    self._state = Ready()
+                    self._warn(f"signals are being written again, after {now - since:.0f} seconds")
+                case Draining(deadline=deadline):
+                    self._state = Draining(deadline, retry_at=now + self.retry_after if again else 0.0)
+                case Ready() | Closed():
+                    pass
+            if refused:
+                last = refused[-1]
+                where = f"{last.signal.type} {last.signal.sequence} of {last.signal.source}"
                 self._to_say.append(
-                    (logging.WARNING, f"{len(again)} signal(s) not written for {waited:.0f} seconds: {reason}")
+                    (logging.ERROR, f"{len(refused)} signal(s) refused and dropped, the last {where}: {last.reason}")
                 )
-        elif self._failing_since is not None:
-            waited, self._failing_since = now - self._failing_since, None
-            self._to_say.append((logging.WARNING, f"signals are being written again, after {waited:.0f} seconds"))
+            self._changed.notify_all()
 
-        if refused:
-            last = refused[-1]
-            self._refused += len(refused)
-            self._last_refusal = f"{last.signal.type} {last.signal.sequence} of {last.signal.source}: {last.reason}"
+    def _close(self, lost: int) -> None:
+        lost += self._not_taken
+        self._state = Closed(lost)
+        if lost:
+            self._to_say.append((logging.ERROR, f"{lost} signal(s) were never written and are lost"))
+
+    def _warn(self, message: str) -> None:
+        self._to_say.append((logging.WARNING, message))
 
     def _say(self) -> None:
-        said, self._to_say = self._to_say, []
-        now = time.monotonic()
-        # Refusals are reported no more than once in `log_every` seconds. Under Inspect the
-        # report is itself an event, so its signal comes here; a destination that refuses
-        # every signal would otherwise have each report cause the next.
-        if self._refused and (self._refusals_said_at is None or now - self._refusals_said_at >= self.log_every):
-            said.append(
-                (logging.ERROR, f"{self._refused} signal(s) refused and dropped, the last {self._last_refusal}")
-            )
-            self._refused, self._refusals_said_at = 0, now
+        with self._changed:
+            said, self._to_say = self._to_say, []
         for level, message in said:
             logger.log(level, message)
 
 
 def open_processor(address: str) -> Processor:
-    """The processor for an address. A local directory is quick enough to export inside `emit`."""
-    return SimpleProcessor(open_exporter(address))
+    """The processor for an address."""
+    return BatchProcessor(open_exporter(address))

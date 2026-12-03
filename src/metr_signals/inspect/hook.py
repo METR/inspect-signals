@@ -10,15 +10,14 @@ log: the subscriber is called when an event is recorded, in progress or not, and
 changes. It is an ordinary function that cannot await, so it hands each signal to a processor's
 `emit`.
 
-Where Inspect does await the hook, the hook waits until every signal emitted so far is written:
-before every model call, and at the end of each sample, each task and the run. So while signals
-cannot be written, a sample stops at its next model call, and nothing ends with a signal
-unwritten. The wait has no timeout: the processor keeps exporting until the destination takes
-the signals. The one exception is a run that is being stopped, whose ends wait a few seconds
-and then let go, so that stopping it works.
+Inspect awaits the hook before every model call, and there the hook waits until every signal
+emitted so far is written. So while signals cannot be written, each sample stops at its next
+model call. The wait has no timeout, and the time spent in it is not charged to the sample's
+limits. Inspect records a model call's own events after this wait, so those are checked at the
+sample's next one.
 
-What the wait does not cover: Inspect records a model call's own events after it has awaited the
-hook, so those are written (or found unwritten) at the sample's next wait, not this one.
+At the end of a run the hook shuts the processor down: it gets `shutdown_seconds` to write what
+is left, and then the run ends whatever happened.
 """
 
 from __future__ import annotations
@@ -41,7 +40,8 @@ from inspect_ai.hooks import (
     TaskEnd,
     TaskStart,
 )
-from inspect_ai.log import EvalError, Transcript, read_eval_log_async, transcript
+from inspect_ai.log import Transcript, read_eval_log_async, transcript
+from inspect_ai.util import suspend_time_limit, suspend_working_limit
 
 from metr_signals.inspect.produce import InspectSignals, SampleEvents, local_publisher, runner_publisher
 from metr_signals.processors import Processor, open_processor
@@ -69,24 +69,16 @@ def _text_back(value: Any, attachments: Mapping[str, str]) -> Any:
     return value
 
 
-def _cancelled(error: EvalError | None) -> bool:
-    """Whether a sample ended because Inspect cancelled it (the run is being stopped).
-
-    Inspect records the cancellation as the sample's error, and its message starts with the
-    exception's name: asyncio's `CancelledError` or trio's `Cancelled`.
-    """
-    return error is not None and error.message.startswith("Cancelled")
-
-
 class SignalHooks(Hooks):
-    # How long a sample, a task or a run that is being stopped waits for its unwritten signals.
-    # One that is not being stopped waits for as long as it takes.
-    stopping_seconds = 5.0
+    # How long the end of a run gives the signals still unwritten. After that they are lost, and
+    # the run ends: Kubernetes gives a pod 30 seconds by default, and so does OpenTelemetry an export.
+    shutdown_seconds = 30.0
+    # How often a sample that is being held says so.
+    hold_log_seconds = 60.0
 
     def __init__(self) -> None:
         self._processor: Processor | None = None
         self._no_exporter: str | None = None  # why there is no processor for METR_SIGNALS_TO
-        self._stopping: set[str] = set()  # run ids
         self._runs: dict[str, InspectSignals] = {}
         self._log_images: dict[str, bool] = {}  # eval id -> the task's `log_images`
         # By sample uuid, from a sample's first hook call to its `on_sample_end`.
@@ -113,17 +105,26 @@ class SignalHooks(Hooks):
             for signal in signals:
                 self._processor.emit(signal)
 
-    async def _written(self, stopping: bool = False) -> None:
-        """Wait until every signal emitted so far is written: for as long as it takes, or for
-        `stopping_seconds` when what is ending was stopped."""
-        timeout = self.stopping_seconds if stopping else None
-        if self._processor is not None:
-            await self._processor.force_flush(timeout)
-        while self._no_exporter is not None and not stopping:
+    async def _hold_until_written(self) -> None:
+        """Wait, for as long as it takes, until every signal emitted so far is written.
+
+        The time spent here is charged to neither the sample's working limit nor its time limit.
+        """
+        with suspend_working_limit(), suspend_time_limit():
+            held = 0.0
+            while not await self._all_written(self.hold_log_seconds):
+                held += self.hold_log_seconds
+                # Logged from the sample, so the sample's own record shows that it was held.
+                why = self._no_exporter or "the signals emitted so far are not written"
+                logger.warning("held before a model call for %.0f seconds: %s", held, why)
+
+    async def _all_written(self, timeout: float) -> bool:
+        if self._no_exporter is not None:
             # Nothing can be published, so nothing may go on: the same hold as a destination
-            # that is down, which only a person can end.
-            logger.error("the run is held, no signal can be written: %s", self._no_exporter)
-            await anyio.sleep(60)
+            # that is down.
+            await anyio.sleep(timeout)
+            return False
+        return self._processor is None or await self._processor.force_flush(timeout)
 
     def _run(self, run_id: str, eval_set_id: str | None) -> InspectSignals:
         if run_id not in self._runs:
@@ -175,7 +176,7 @@ class SignalHooks(Hooks):
     async def on_before_model_generate(self, data: BeforeModelGenerate) -> None:
         # Inspect awaits this before every model call, so here a sample stops while signals
         # cannot be written.
-        await self._written()
+        await self._hold_until_written()
 
     @override
     async def on_task_start(self, data: TaskStart) -> None:
@@ -197,13 +198,8 @@ class SignalHooks(Hooks):
             except OSError as error:
                 logger.warning("task_end is published without the log's reductions: %s", error)
                 reductions = None
-        if log.status == "cancelled":
-            self._stopping.add(data.run_id)
-        try:
-            run = self._run(data.run_id, data.eval_set_id)
-            self._emit([run.task_end(log.model_copy(update={"reductions": reductions}))])
-        finally:
-            await self._written(stopping=data.run_id in self._stopping)
+        run = self._run(data.run_id, data.eval_set_id)
+        self._emit([run.task_end(log.model_copy(update={"reductions": reductions}))])
 
     @override
     async def on_sample_attempt_start(self, data: SampleAttemptStart) -> None:
@@ -245,24 +241,16 @@ class SignalHooks(Hooks):
             # timeline is written as a list of event uuids, so it is small.
             sample = sample.model_copy(update={"timelines": list(transcript().timelines)})
         self._emit([run.sample_end(data.eval_id, sample)])
-        # Inspect ends a cancelled sample where cancellation cannot reach, so an endless wait
-        # here could only be ended by killing the process.
-        await self._written(stopping=_cancelled(sample.error))
 
     @override
     async def on_run_end(self, data: RunEnd) -> None:
-        stopping = data.exception is not None or data.run_id in self._stopping
-        self._stopping.discard(data.run_id)
         self._runs.pop(data.run_id, None)
         # A sample cut short with the run never reaches on_sample_end.
         for sample_id in list(self._unsubscribe):
             self._stop_following(sample_id)
         for kept in (self._samples, self._following, self._retried_text, self._log_images):
             kept.clear()
-        try:
-            await self._written(stopping)
-        finally:
-            self._no_exporter = None
-            if self._processor is not None:
-                processor, self._processor = self._processor, None
-                await processor.shutdown(self.stopping_seconds if stopping else None)
+        self._no_exporter = None
+        if self._processor is not None:
+            processor, self._processor = self._processor, None
+            await processor.shutdown(self.shutdown_seconds)

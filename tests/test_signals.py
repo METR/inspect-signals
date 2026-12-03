@@ -24,7 +24,7 @@ from inspect_ai.model import get_model
 from inspect_ai.util import CheckpointConfig, TurnInterval
 
 import metr_signals.inspect._registry  # noqa: F401  registers the hook when the package isn't installed
-from metr_signals import Exporter, Failure, Signal, SimpleProcessor, exporters, read_signals
+from metr_signals import BatchProcessor, Exporter, Failure, Signal, exporters, read_signals
 from metr_signals.inspect import check_log, hook, log_from_signals, logs_from_signals, signals_from_log
 from metr_signals.inspect.compare import compare_meaning, compare_stored
 from metr_signals.inspect.produce import IMAGE_REMOVED, name_of
@@ -309,7 +309,7 @@ def test_a_held_run_can_be_stopped(tmp_path: Path, destination: str) -> None:
     (tmp_path / "a-file-in-the-way").write_text("")
     to = destination if "://" in destination else str(tmp_path / destination)
     notes = tmp_path / "notes"
-    env = {**os.environ, "METR_SIGNALS_TO": to, "TEST_NOTES": str(notes)}
+    env = {**os.environ, "METR_SIGNALS_TO": to, "TEST_NOTES": str(notes), "TEST_SHUTDOWN_SECONDS": "2"}
 
     run = subprocess.Popen([sys.executable, "-m", "tests.run_small", str(tmp_path / "logs")], cwd=REPO, env=env)
     try:
@@ -322,9 +322,10 @@ def test_a_held_run_can_be_stopped(tmp_path: Path, destination: str) -> None:
         time.sleep(3)
         assert run.poll() is None and not (notes / "model-called").exists()
 
-        # Ctrl-C ends it. A run being stopped gives its signals a few seconds, not for ever.
+        # Ctrl-C ends it. The hold is a wait that can be cancelled, and the end of the run gives
+        # the unwritten signals the shutdown time (two seconds here) and no more.
         run.send_signal(os_signal.SIGINT)
-        run.wait(timeout=60)
+        run.wait(timeout=30)
     finally:
         if run.poll() is None:
             run.kill()
@@ -347,51 +348,73 @@ def test_signals_that_cannot_be_written_from_the_middle_of_a_sample(
 
         def go_down(self) -> None:
             self.down_at = time.monotonic()
-            self.up_at = self.down_at + 2
+            self.up_at = self.down_at + OUTAGE
 
         def export(self, signals: Sequence[Signal]) -> list[Failure]:
             if self.down_at <= time.monotonic() < self.up_at:
                 return [Failure(signal, True, "down") for signal in signals]
-            return self.inner.export(signals)
+            failures = self.inner.export(signals)
+            not_written = {failure.signal.id for failure in failures}
+            written_at.update({s.id: time.monotonic() for s in signals if s.id not in not_written})
+            return failures
 
         def shutdown(self) -> None:
             self.inner.shutdown()
 
-    destinations: list[DownForAWhile] = []
+    class NotingWhenEmitted(BatchProcessor):
+        def emit(self, signal: Signal) -> None:
+            emitted_at[signal.id] = time.monotonic()
+            super().emit(signal)
 
-    def processor(address: str) -> SimpleProcessor:
+    OUTAGE, LIMIT = 4.0, 3
+    destinations: list[DownForAWhile] = []
+    emitted_at: dict[str, float] = {}
+    written_at: dict[str, float] = {}
+
+    def processor(address: str) -> BatchProcessor:
         destinations.append(DownForAWhile(exporters.open_exporter(address)))
-        return SimpleProcessor(destinations[-1], retry_after=0.1)
+        return NotingWhenEmitted(destinations[-1], retry_after=0.1)
 
     monkeypatch.setattr(hook, "open_processor", processor)
+    monkeypatch.setattr(hook.SignalHooks, "hold_log_seconds", 1.0)
     tasks.MODEL_CALLS.clear()
-    # The destination goes down inside a tool call, so the first signal it fails is one emitted
-    # from the function Inspect calls with each event.
+    # The destination goes down in the middle of a sample, inside a tool call.
     tasks.WHEN_ADD_IS_CALLED.append(lambda: destinations[0].go_down())
 
+    # Each sample may take three seconds, of clock time and of working time. The outage is four.
     logs = inspect_eval(
         tasks.small_task(),
         model=get_model("mockllm/model", custom_outputs=tasks.scripted_small),
         log_dir=str(tmp_path / "logs"),
         log_format="eval",
         display="none",
+        time_limit=LIMIT,
+        working_limit=LIMIT,
     )
     assert logs[0].status == "success"
     (destination,) = destinations
-    # No model was called while it was down, by either sample. The calls there were came before and after.
-    assert not [at for at in tasks.MODEL_CALLS if destination.down_at < at < destination.up_at]
+    # When a model was called, every signal emitted before the hook's wait for that call had been
+    # written. (A tenth of a second before the call is before that wait: the wait is the last
+    # thing Inspect does before it records the call and makes it.)
+    for called in tasks.MODEL_CALLS:
+        unwritten = [id for id, at in emitted_at.items() if at < called - 0.1 and written_at[id] > called]
+        assert not unwritten, f"{len(unwritten)} signal(s) were unwritten when a model was called"
+    # Signals did go unwritten for the length of the outage, and models were called after it.
+    assert max(written_at[id] - emitted_at[id] for id in emitted_at) > OUTAGE - 1
     assert [at for at in tasks.MODEL_CALLS if at >= destination.up_at]
-    # Nothing is missing, the processor's own warnings included: Inspect records them as events of the sample.
+
+    # The time a sample was held is charged to neither of its limits, so both finished.
+    samples = read_eval_log(logs[0].location).samples or []
+    assert [(sample.limit, sample.error) for sample in samples] == [(None, None), (None, None)]
+    assert all((sample.total_time or 0) > OUTAGE - 1 and (sample.working_time or 0) < LIMIT for sample in samples)
+
+    # Nothing is missing, and each sample's own record says it was held.
     no_gaps(live)
     rebuilt = rebuilt_from(live, tmp_path)
     assert compare_meaning(Path(logs[0].location), rebuilt) == {}
-    warnings = [
-        event.message.message
-        for sample in read_eval_log(str(rebuilt)).samples or []
-        for event in sample.events
-        if event.event == "logger"
-    ]
-    assert any("not written" in text for text in warnings) and any("written again" in text for text in warnings)
+    for sample in read_eval_log(str(rebuilt)).samples or []:
+        said = [event.message.message for event in sample.events if event.event == "logger"]
+        assert any("held before a model call" in text for text in said), sample.id
 
 
 def test_two_tasks_in_one_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

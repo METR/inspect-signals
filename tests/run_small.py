@@ -9,6 +9,7 @@ after every turn, so a second run resumes an unfinished sample from its last che
 
 from __future__ import annotations
 
+import os
 import sys
 
 import inspect_ai._util._async as inspect_async
@@ -17,10 +18,14 @@ from inspect_ai.model import get_model
 from inspect_ai.util import CheckpointConfig, TurnInterval
 
 import metr_signals.inspect._registry  # noqa: F401  registers the hook when the package isn't installed
+from metr_signals.inspect.hook import SignalHooks
 from tests import tasks
 
 
 def main() -> None:
+    if "TEST_SHUTDOWN_SECONDS" in os.environ:
+        # For a test that stops a run whose signals cannot be written, and should not take 30 seconds.
+        SignalHooks.shutdown_seconds = float(os.environ["TEST_SHUTDOWN_SECONDS"])
     checkpoints = sys.argv[2:] == ["checkpoints"]
     success, _ = eval_set(
         tasks.agent_task() if checkpoints else tasks.small_task(),

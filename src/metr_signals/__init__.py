@@ -12,13 +12,16 @@ from metr_signals.exporters import (
     open_exporter,
     read_signals,
 )
-from metr_signals.processors import Processor, SimpleProcessor, open_processor
+from metr_signals.processors import BatchProcessor, Closed, Draining, Processor, Ready, Retrying, open_processor
 from metr_signals.signal import Publisher, Signal, decode_body, encode_body
 
 __all__ = [
+    "BatchProcessor",
+    "Closed",
     "DirectoryExporter",
     "DirectoryPayloads",
     "DirectoryReader",
+    "Draining",
     "Exporter",
     "Failure",
     "Offload",
@@ -26,8 +29,9 @@ __all__ = [
     "Processor",
     "Publisher",
     "Reader",
+    "Ready",
+    "Retrying",
     "Signal",
-    "SimpleProcessor",
     "decode_body",
     "encode_body",
     "open_exporter",
