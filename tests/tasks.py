@@ -37,7 +37,7 @@ def add():
         """
         await sandbox().exec(["true"])
         if x == 20:
-            # Sample k2 only, so its tool call can be watched, or the run killed, while it is in progress.
+            # Slow the tool call of sample k2, so the demo shows it in progress and a test can kill the run during it.
             await anyio.sleep(float(os.environ.get("TEST_SLOW_SECONDS", "0")))
         if (x, y) in FAIL_ONCE_FOR:
             FAIL_ONCE_FOR.discard((x, y))

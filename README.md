@@ -31,13 +31,13 @@ Each conversation message is sent once. A `model` signal refers to its messages 
 
 ## The hook
 
-Installing the package registers an Inspect hook, `metr_signals/signals`. It is off until `METR_SIGNALS_TO` names a directory. Then a run writes the signals above as it goes, through that directory's exporter.
+Installing the package registers an Inspect hook, `metr_signals/signals`. Set `METR_SIGNALS_TO` to a directory to turn it on. A run then writes the signals above to that directory as it goes.
 
-- **When.** A signal is written when Inspect records an event, in progress or not, and again when the event completes. A tool call's first signal is in the file before the tool has run.
-- **`METR_SIGNALS_JOB`** is the Hawk job the run belongs to. With it every `source` starts `/runner/<job>/<run>/` and every signal carries `job`; without it sources start `/inspect/<run>/`.
-- **A write that fails does not change the run.** The first failure is logged, and when the run ends, how many signals it lost. An address there is no exporter for is logged once and nothing is written.
-- **To require it**, set `INSPECT_REQUIRED_HOOKS="metr_signals/signals"`: an eval then fails at startup if the hook is missing.
-- **`just demo`** runs a small scripted eval with the hook on, prints each signal as it is written, and compares a log rebuilt from the signals with Inspect's.
+- The hook writes a signal when Inspect records an event and again when the event completes. A tool call's first signal is written before the tool runs.
+- Set `METR_SIGNALS_JOB` to the Hawk job the run belongs to. Every `source` then starts `/runner/<job>/<run>/` and every signal has `job`. Otherwise sources start `/inspect/<run>/`.
+- The hook logs the first failed write and the run continues. When the run ends, the hook logs how many signals were lost.
+- Set `INSPECT_REQUIRED_HOOKS="metr_signals/signals"` to make an eval fail at startup if the hook is missing.
+- `just demo` runs a scripted eval with the hook on, prints each signal as it is written, and compares the log rebuilt from the signals with Inspect's.
 
 ## Signals back to a log
 
