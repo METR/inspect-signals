@@ -3,9 +3,9 @@
 
 from __future__ import annotations
 
-from typing import Annotated, Any, Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
 
 class Signal(BaseModel):
@@ -32,4 +32,6 @@ class Signal(BaseModel):
     causationid: Annotated[str | None, Field(description="The id of the signal it answers.")] = None
     dataref: Annotated[str | None, Field(description="Where data is, when it was moved to storage.")] = None
     datasha256: Annotated[str | None, Field(description="The SHA-256 of the data dataref points at.")] = None
-    data: Annotated[dict[str, Any] | None, Field(description="The event itself, in its source's own format.")] = None
+    data: Annotated[dict[str, JsonValue] | None, Field(description="The event itself, in its source's own format.")] = (
+        None
+    )
