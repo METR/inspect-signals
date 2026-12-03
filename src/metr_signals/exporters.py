@@ -1,4 +1,4 @@
-"""Where signals go and reading them back, for a local directory. Nothing here imports Inspect."""
+"""Where signals go, and reading them back. The brief: https://docs.google.com/document/d/1H7o8T8VhAVExh0txhJzyekRH5cA-A68g3Au24qmdkWU/edit"""
 
 from __future__ import annotations
 
