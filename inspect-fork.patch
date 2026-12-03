@@ -1,0 +1,151 @@
+From 35e5d4ba2cbaaaec16a07f678cdc3fd69b015003 Mon Sep 17 00:00:00 2001
+From: Panda Kumar-Smith <panda@metr.org>
+Date: Wed, 2 Dec 2026 20:37:57 +0000
+Subject: [PATCH] feat: let a package subscribe to a transcript and number
+ messages as Inspect does
+
+Transcript.subscribe() is the change in UKGovernmentBEIS/inspect_ai#5537, applied
+as is. condense_model_event_with_indices and its two index classes are exported
+from inspect_ai.log beside condense_events, so a package that writes events as
+they are recorded can send each message once without importing a private module.
+
+Local prototype commit for the METR signals work; not pushed.
+
+Co-Authored-By: Claude Fable 5 <noreply@anthropic.com>
+---
+ src/inspect_ai/log/__init__.py           |  8 +++++
+ src/inspect_ai/log/_transcript.py        | 26 ++++++++++++++
+ tests/log/test_transcript_subscribers.py | 45 ++++++++++++++++++++++--
+ 3 files changed, 77 insertions(+), 2 deletions(-)
+
+diff --git a/src/inspect_ai/log/__init__.py b/src/inspect_ai/log/__init__.py
+index db8c87250..2fe2cfc29 100644
+--- a/src/inspect_ai/log/__init__.py
++++ b/src/inspect_ai/log/__init__.py
+@@ -1,6 +1,11 @@
+ from inspect_ai._sentinel._config import SentinelConfig, SentinelEntry
+ from inspect_ai._util.deprecation import relocated_module_attribute
+ from inspect_ai._util.error import EvalError, WriteConflictError
++from inspect_ai.event._pool_index import (
++    CallPoolIndex,
++    MessagePoolIndex,
++    condense_model_event_with_indices,
++)
+ 
+ from ._bundle import bundle_log_dir
+ from ._condense import (
+@@ -160,6 +165,9 @@ __all__ = [
+     "read_eval_log_samples_by_id_async",
+     "condense_sample",
+     "condense_events",
++    "condense_model_event_with_indices",
++    "CallPoolIndex",
++    "MessagePoolIndex",
+     "EventsData",
+     "expand_events",
+     "resolve_sample_attachments",
+diff --git a/src/inspect_ai/log/_transcript.py b/src/inspect_ai/log/_transcript.py
+index ed2f5a94f..b65bb0154 100644
+--- a/src/inspect_ai/log/_transcript.py
++++ b/src/inspect_ai/log/_transcript.py
+@@ -1290,6 +1290,32 @@ class Transcript:
+             copied_events.append(event)
+         return copied_events
+ 
++    def subscribe(self, callback: Callable[[Event], None]) -> Callable[[], None]:
++        """Subscribe to events as they are recorded in the transcript.
++
++        The callback runs synchronously, in the task that records the event,
++        each time an event is added or updated. For a `ModelEvent` it runs
++        before `call` is replaced by a condensed copy (long strings moved into
++        `attachments`), so a callback that receives a newly set `call` sees
++        the request and response as recorded by the provider (media data may
++        already be removed); keep a reference to `event.call` during the
++        callback to retain that form, since later notifications of the same
++        event carry the condensed copy. `call` is `None` when `log_model_api`
++        drops it: by default this happens for successful calls after the
++        first few per model (`log_model_api=True` keeps every call). For
++        events restored from a checkpoint, `call` is delivered already
++        condensed. The event is owned by the transcript: a callback
++        may read it and retain references, but must not mutate it. A callback
++        that raises is logged and does not affect other subscribers.
++
++        Args:
++            callback: Function called with each recorded event.
++
++        Returns:
++            Function that removes the subscription (safe to call more than once).
++        """
++        return self._subscribe(callback)
++
+     def _subscribe(self, event_logger: Callable[[Event], None]) -> Callable[[], None]:
+         return self._add_subscription(
+             self._create_subscription(
+diff --git a/tests/log/test_transcript_subscribers.py b/tests/log/test_transcript_subscribers.py
+index a58a56d53..63d310a71 100644
+--- a/tests/log/test_transcript_subscribers.py
++++ b/tests/log/test_transcript_subscribers.py
+@@ -1,13 +1,15 @@
+-"""Tests for the private `Transcript._subscribe` multi-cast API."""
++"""Tests for the `Transcript.subscribe` / `Transcript._subscribe` multi-cast API."""
+ 
++import json
+ import logging
+ from unittest.mock import patch
+ 
+ from inspect_ai._util.constants import SKIP_TRANSCRIPT_DISPATCH
+-from inspect_ai.event import Event
++from inspect_ai.event import Event, ModelEvent
+ from inspect_ai.event._info import InfoEvent
+ from inspect_ai.event._logger import LoggerEvent, LoggingMessage
+ from inspect_ai.log._transcript import Transcript
++from inspect_ai.model import GenerateConfig, ModelCall, ModelOutput
+ 
+ 
+ def _info(data: str) -> InfoEvent:
+@@ -198,3 +200,42 @@ def test_reentrant_duplicate_callback_subscriptions_use_independent_guards() ->
+     tr._event(_info("outer"))
+ 
+     assert seen == ["outer", "inner", "outer", "inner"]
++
++
++def test_subscribe_observes_model_call_before_condensing() -> None:
++    """The public hook sees a completed ModelEvent's call before it is condensed."""
++    tr = Transcript()
++    seen: list[ModelCall | None] = []
++
++    def on_event(event: Event) -> None:
++        if isinstance(event, ModelEvent):
++            seen.append(event.call)
++
++    tr.subscribe(on_event)
++
++    long_text = "x" * 150  # over the 100-char attachment threshold
++    event = ModelEvent(
++        model="test",
++        input=[],
++        tools=[],
++        tool_choice="auto",
++        config=GenerateConfig(),
++        output=ModelOutput(),
++        pending=True,
++    )
++    tr._event(event)
++    raw_call = ModelCall(
++        request={"messages": [{"role": "user", "content": long_text}]},
++        response={"content": long_text},
++    )
++    event.call = raw_call
++    event.pending = None
++    tr._event_updated(event)
++
++    assert seen[-1] is raw_call
++    assert raw_call.request == {"messages": [{"role": "user", "content": long_text}]}
++    assert raw_call.response == {"content": long_text}
++    # the transcript condensed the call only after notifying
++    condensed = event.call
++    assert condensed is not None and condensed is not raw_call
++    assert long_text not in json.dumps(condensed.request)
+-- 
+2.43.0
+
