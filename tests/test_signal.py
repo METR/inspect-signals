@@ -11,7 +11,7 @@ def test_a_signal_reads_back_as_it_was_written() -> None:
     data = {"score": math.nan, "bounds": [math.inf, -math.inf], "text": "half a pair: \ud83d"}
     signal = Producer("/inspect/run").signal("org.metr.inspect.score.v1", "sample/a", NOW, data, originid="event-1")
     line = signal.to_json()
-    json.loads(line.encode())  # UTF-8 can hold the line, though not half a surrogate pair as it is
+    json.loads(line.encode())  # the line encodes as UTF-8 although the text holds a lone surrogate
     back = Signal.from_json(line)
     assert back == signal
     decoded = decode_data(back.data)
