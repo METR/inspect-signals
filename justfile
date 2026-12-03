@@ -4,9 +4,14 @@ test:
 lint:
     uv run ruff check .
     uv run ruff format --check .
+    uv run datamodel-codegen --check
 
 typecheck:
     uv run basedpyright
+
+# Write the Signal model from its schema, src/metr_signals/signal.openapi.yaml.
+generate:
+    uv run datamodel-codegen
 
 # A small scripted eval (no provider is called) with the hook on. Prints each signal as it is
 # written (the second sample's tool call sits "in progress" for three seconds), then says
