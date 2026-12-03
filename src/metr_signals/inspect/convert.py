@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any
@@ -24,6 +25,7 @@ from metr_signals.signal import Signal, decode_data
 
 _events = pydantic.TypeAdapter(list[Event])
 _messages = pydantic.TypeAdapter(list[ChatMessage])
+_Ended = tuple[dict[str, Any], list[Signal]]  # a sample's `sample_end` data, and all of its signals
 
 
 def log_header(path: str | Path) -> EvalLog:
@@ -76,9 +78,9 @@ def _refuse_holes(signals: Iterable[Signal]) -> None:
     for signal in signals:
         numbers.setdefault(signal.source, set()).add(int(signal.sequence))
     for source, seen in numbers.items():
-        missing = [n for n in range(1, max(seen) + 1) if n not in seen]
+        missing = list(itertools.islice((n for n in range(1, max(seen) + 1) if n not in seen), 5))
         if missing:
-            raise ValueError(f"signals {missing[:5]} never arrived for {source}")
+            raise ValueError(f"signals {missing} never arrived for {source}")
 
 
 def _in_index_order(signals: list[Signal], name: str) -> list[Any]:
@@ -123,17 +125,24 @@ def logs_from_signals(signals: Iterable[Signal]) -> list[EvalLog]:
     a new eval id and runs only the samples not already logged, and Inspect writes one log with
     both attempts' samples. So a task's log is its last task end and, for each sample id and
     epoch, the last sample that ended. Attempts are ordered by the order the signals are given in
-    (the order written): each has its own sources, so `sequence` cannot order them.
+    (the order written): each has its own sources, so `sequence` cannot order them. A signal given
+    twice, the same `id`, counts once.
 
     Raises if a stream any of the logs is rebuilt from has a hole: one refusal stops all of them.
     """
     by_subject: dict[str, list[Signal]] = {}
+    seen: set[str] = set()
     for signal in signals:
-        if signal.subject is not None:
+        if signal.subject is not None and signal.id not in seen:
+            seen.add(signal.id)
             by_subject.setdefault(signal.subject, []).append(signal)
     tasks = [group for subject, group in by_subject.items() if subject.startswith("task/")]
-    samples = [group for subject, group in by_subject.items() if subject.startswith("sample/")]
-    return [_task_log(task, samples) for task in tasks if _named(task, "task_end")]
+    # Each sample that ended, under the attempt (eval id) that ran it, with its `sample_end` read once.
+    ended: dict[str, list[_Ended]] = {}
+    for subject, group in by_subject.items():
+        if subject.startswith("sample/") and (ends := _named(group, "sample_end")):
+            ended.setdefault(ends[0]["eval_id"], []).append((ends[0], group))
+    return [_task_log(task, ended) for task in tasks if _named(task, "task_end")]
 
 
 def log_from_signals(signals: Iterable[Signal]) -> EvalLog:
@@ -144,24 +153,19 @@ def log_from_signals(signals: Iterable[Signal]) -> EvalLog:
     return logs[0]
 
 
-def _task_log(task: list[Signal], samples: list[list[Signal]]) -> EvalLog:
+def _task_log(task: list[Signal], ended: dict[str, list[_Ended]]) -> EvalLog:
     _refuse_holes(task)  # each sample's own stream is checked by `final_events`
-    # Each attempt at the task has its own eval id; the task's start signals give their order.
-    attempt_of = {start["eval_id"]: n for n, start in enumerate(_named(task, "task_start"))}
-
-    latest: dict[tuple[str | int, int], tuple[int, dict[str, Any], list[Signal]]] = {}
-    for sample in samples:
-        sample_ends = _named(sample, "sample_end")
-        if sample_ends and (attempt := attempt_of.get(sample_ends[0]["eval_id"])) is not None:
-            key = (sample_ends[0]["sample"]["id"], sample_ends[0]["sample"]["epoch"])
-            if key not in latest or attempt > latest[key][0]:
-                latest[key] = (attempt, sample_ends[0], sample)
+    latest: dict[tuple[str | int, int], _Ended] = {}
+    # Each attempt at the task has its own eval id, and the task's start signals give their order,
+    # so a sample that ended later replaces one with the same id and epoch that ended earlier.
+    for start in _named(task, "task_start"):
+        for end, sample in ended.get(start["eval_id"], []):
+            latest[(end["sample"]["id"], end["sample"]["epoch"])] = (end, sample)
 
     log = EvalLog.model_validate(_named(task, "task_end")[-1]["log"])
     # The events go in before validation: a sample's timelines name events by uuid, and Inspect
     # resolves those names against the sample's events while it validates.
     log.samples = [
-        EvalSample.model_validate({**end["sample"], "events": final_events(sample)})
-        for _, end, sample in latest.values()
+        EvalSample.model_validate({**end["sample"], "events": final_events(sample)}) for end, sample in latest.values()
     ]
     return log

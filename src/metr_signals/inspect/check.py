@@ -12,6 +12,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any, TypedDict
 
+import pydantic
 from inspect_ai.log import EvalLog, EvalSample, read_eval_log_sample, read_eval_log_sample_summaries
 
 from metr_signals.inspect.compare import differences
@@ -74,6 +75,13 @@ def _paths(a: Any, b: Any) -> Counter[str]:
     return Counter(path for path, _, _ in differences(a, b))
 
 
+def reason(error: BaseException) -> str:
+    """Why a log or a sample failed, in a line that holds no value from the log: pydantic's own message quotes its input."""
+    if isinstance(error, pydantic.ValidationError):
+        return f"ValidationError: {error.error_count()} in {error.title}"
+    return f"{type(error).__name__}: {str(error).partition('\n')[0][:120]}"
+
+
 def check_log(path: str | Path) -> LogCheck:
     """The check of one `.eval` log. Raises `ValueError` for any other format."""
     header = log_header(path)
@@ -107,7 +115,7 @@ def check_log(path: str | Path) -> LogCheck:
             paths = _paths(original, jsonable_python(rebuilt))
         except CONVERSION_ERRORS as error:
             counts["failed"] += 1
-            errors[f"{type(error).__name__}: {str(error).splitlines()[0][:120]}"] += 1
+            errors[reason(error)] += 1
             continue
         if paths:
             counts["differ"] += 1
