@@ -6,16 +6,13 @@ import dataclasses
 import datetime
 import io
 import json
-import re
+import urllib.parse
 import uuid
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Protocol
 
 from metr_signals.signal import Signal
-
-# How an address that is not a path begins: a URL's scheme, of two letters or more.
-_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]+:")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -84,10 +81,12 @@ class DirectoryExporter:
 
 
 def _local_directory(address: str | Path) -> Path:
-    path = str(address).removeprefix("file://")
-    if not path or _SCHEME.match(path):
+    url = urllib.parse.urlsplit(str(address))
+    if url.scheme == "file" and url.netloc in ("", "localhost"):
+        return Path(urllib.parse.unquote(url.path))
+    if url.scheme or not str(address):
         raise NotImplementedError(f"{str(address)!r} is not a local directory, the only kind of address so far")
-    return Path(path)
+    return Path(address)
 
 
 def open_exporter(address: str) -> Exporter:
