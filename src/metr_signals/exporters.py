@@ -102,9 +102,13 @@ def read_signals(address: str | Path) -> list[Signal]:
 
     A line that is not JSON is passed over: a killed exporter or a failed write leaves a line cut short,
     and part of a JSON object is never JSON. A whole last line that lacks only its newline is read.
+    Raises `FileNotFoundError` if there is no such directory.
     """
+    directory = _local_directory(address)
+    if not directory.is_dir():
+        raise FileNotFoundError(f"{directory} is not a directory")
     signals: list[Signal] = []
-    for path in sorted(_local_directory(address).glob("*.jsonl")):
+    for path in sorted(directory.glob("*.jsonl")):
         with path.open("rb") as file:
             for line in file:
                 if line.strip():
