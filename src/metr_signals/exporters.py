@@ -1,4 +1,4 @@
-"""Where signals go, and reading them back. The brief: https://docs.google.com/document/d/1H7o8T8VhAVExh0txhJzyekRH5cA-A68g3Au24qmdkWU/edit"""
+"""Exporters write signals to a destination. The brief: https://docs.google.com/document/d/1H7o8T8VhAVExh0txhJzyekRH5cA-A68g3Au24qmdkWU/edit"""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ from metr_signals.signal import Signal
 
 @dataclasses.dataclass(frozen=True)
 class Failure:
-    """A signal the destination does not have: `retriable` if sending it again could work, refused if not."""
+    """A signal that was not written. `retriable` is True when sending it again could succeed."""
 
     signal: Signal
     retriable: bool
@@ -25,25 +25,25 @@ class Failure:
 
 
 class Exporter(Protocol):
-    """A destination. The interface is OpenTelemetry's exporter."""
+    """OpenTelemetry's exporter interface, for signals."""
 
     def export(self, signals: Sequence[Signal]) -> list[Failure]:
-        """Send signals in order and block for the answer. Returns a failure for each the destination lacks."""
+        """Write signals in order and block until the destination answers. Return a `Failure` for each signal not written."""
         ...
 
     def shutdown(self) -> None: ...
 
 
 class DirectoryExporter:
-    """Appends signals to one JSON Lines file in a local directory, a line per signal.
+    """Append signals to a JSON Lines file in a local directory, one line per signal.
 
-    The file is named by the time the exporter started, so a directory's files sort in the order they were started.
+    Each exporter writes its own file, named by its start time, so file names sort in start order.
     """
 
     def __init__(self, directory: str | Path) -> None:
         self.directory = Path(directory)
         self._file: io.FileIO | None = None
-        self._cut = False  # a write failed, so the file may end in the middle of a line
+        self._last_write_failed = False
 
     def export(self, signals: Sequence[Signal]) -> list[Failure]:
         failures: list[Failure] = []
@@ -57,20 +57,20 @@ class DirectoryExporter:
                 failures.append(Failure(signal, False, f"not JSON: {error}"))
         try:
             file = self._file or self._open()
-            # After a failed write, end whatever line it left, so these signals start their own.
-            unwritten = memoryview((("\n" if self._cut else "") + "".join(lines)).encode())
+            # A failed write can leave a partial line. Start a new line so these signals are not appended to it.
+            unwritten = memoryview((("\n" if self._last_write_failed else "") + "".join(lines)).encode())
             while unwritten:
                 unwritten = unwritten[file.write(unwritten) :]
-            self._cut = False
+            self._last_write_failed = False
         except OSError as error:
-            self._cut = self._file is not None
+            self._last_write_failed = self._file is not None
             failures += [Failure(signal, True, str(error)) for signal in sent]
         return failures
 
     def _open(self) -> io.FileIO:
         self.directory.mkdir(parents=True, exist_ok=True)
         started = datetime.datetime.now(datetime.UTC).strftime("%Y%m%dT%H%M%S.%fZ")
-        # Unbuffered: when `export` returns, the operating system has what was written.
+        # Unbuffered, so the operating system has every byte when `export` returns.
         self._file = (self.directory / f"{started}-{uuid.uuid4().hex[:8]}.jsonl").open("ab", buffering=0)
         return self._file
 
@@ -90,19 +90,18 @@ def _local_directory(address: str | Path) -> Path:
 
 
 def open_exporter(address: str) -> Exporter:
-    """The exporter for an address: a local directory, as a path or a `file://` URL.
+    """Return the exporter for an address: a local directory, given as a path or a `file://` URL.
 
-    Any other scheme (`s3://…`, `arn:…`) or an empty address raises `NotImplementedError` until the Signal Stream exists.
+    Raise `NotImplementedError` for any other scheme (`s3://…`, `arn:…`) and for an empty address.
     """
     return DirectoryExporter(_local_directory(address))
 
 
 def read_signals(address: str | Path) -> list[Signal]:
-    """A local directory's signals: files in the order their exporters started, a file's lines in order.
+    """Return the signals in a local directory, ordered by file name, then by line.
 
-    A line that is not JSON is passed over: a killed exporter or a failed write leaves a line cut short,
-    and part of a JSON object is never JSON. A whole last line that lacks only its newline is read.
-    Raises `FileNotFoundError` if there is no such directory.
+    Skip a line that is not JSON: a killed exporter or a failed write leaves a truncated line.
+    Raise `FileNotFoundError` if the directory does not exist.
     """
     directory = _local_directory(address)
     if not directory.is_dir():
