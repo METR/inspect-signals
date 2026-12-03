@@ -8,7 +8,8 @@ import math
 import re
 import uuid
 from collections import defaultdict
-from typing import Any
+
+from pydantic import JsonValue
 
 from metr_signals import _signal_model
 
@@ -40,27 +41,35 @@ class Signal(_signal_model.Signal):
         return cls.model_validate(json.loads(line))
 
 
-def encode_data(value: Any) -> Any:
-    """Return `value` with NaN and the infinities replaced by `{"$numberDouble": "NaN"}`, MongoDB Extended JSON's form."""
+def _encode_value(value: JsonValue) -> JsonValue:
     if isinstance(value, float) and not math.isfinite(value):
         return {_NUMBER_DOUBLE: "NaN" if math.isnan(value) else "Infinity" if value > 0 else "-Infinity"}
     if isinstance(value, dict):
-        return {key: encode_data(item) for key, item in value.items()}
+        return {key: _encode_value(item) for key, item in value.items()}
     if isinstance(value, (list, tuple)):
-        return [encode_data(item) for item in value]
+        return [_encode_value(item) for item in value]
     return value
 
 
-def decode_data(value: Any) -> Any:
-    """Return `value` with each `{"$numberDouble": ...}` replaced by its float."""
+def _decode_value(value: JsonValue) -> JsonValue:
     if isinstance(value, dict):
         number = value.get(_NUMBER_DOUBLE)
         if len(value) == 1 and isinstance(number, str) and number in _NON_FINITE:
             return _NON_FINITE[number]
-        return {key: decode_data(item) for key, item in value.items()}
+        return {key: _decode_value(item) for key, item in value.items()}
     if isinstance(value, list):
-        return [decode_data(item) for item in value]
+        return [_decode_value(item) for item in value]
     return value
+
+
+def encode_data(data: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    """Return `data` with NaN and the infinities replaced by `{"$numberDouble": "NaN"}`, MongoDB Extended JSON's form."""
+    return {key: _encode_value(value) for key, value in data.items()}
+
+
+def decode_data(data: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    """Return `data` with each `{"$numberDouble": ...}` replaced by its float."""
+    return {key: _decode_value(value) for key, value in data.items()}
 
 
 class Producer:
@@ -73,14 +82,14 @@ class Producer:
     def __init__(self, source_prefix: str, job: str | None = None) -> None:
         self.source_prefix = source_prefix
         self.job = job
-        self._sent: defaultdict[str, int] = defaultdict(int)
+        self._count_by_source: defaultdict[str, int] = defaultdict(int)
 
     def signal(
         self,
         type: str,
         stream: str,
         time: datetime.datetime | str,
-        data: dict[str, Any],
+        data: dict[str, JsonValue],
         *,
         subject: str | None = None,
         dataschema: str | None = None,
@@ -90,8 +99,8 @@ class Producer:
         if isinstance(time, datetime.datetime) and time.utcoffset() is None:
             raise ValueError("a signal's time needs a UTC offset: RFC 3339 has no local time")
         source = f"{self.source_prefix}/{stream}"
-        self._sent[source] += 1
-        sequence = f"{self._sent[source]:010d}"
+        self._count_by_source[source] += 1
+        sequence = f"{self._count_by_source[source]:010d}"
         return Signal(
             # The id is derived from source and sequence, so a signal written twice has one id.
             id=str(uuid.uuid5(_ID_NAMESPACE, f"{source}|{sequence}")),
