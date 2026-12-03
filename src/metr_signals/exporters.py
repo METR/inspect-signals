@@ -19,6 +19,7 @@ import datetime
 import hashlib
 import io
 import json
+import re
 import uuid
 from collections.abc import AsyncIterator, Iterator, Sequence
 from pathlib import Path
@@ -28,6 +29,8 @@ from metr_signals.signal import Signal
 
 # The size at which the event spec moves a body to storage, so a directory holds what a bus will carry.
 DIRECTORY_MAX_SIGNAL_BYTES = 1_000_000
+# How an address that is not a path begins: a URL's scheme, of two letters or more.
+_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]+:")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -252,11 +255,12 @@ class DirectoryReader:
 def open_exporter(address: str) -> Exporter:
     """The exporter for an address: what takes a signal of any size and gets it to that destination.
 
-    A local directory now. A bus's address comes with the bus.
+    A local directory now, as a path or a `file://` URL. A bus's address comes with the bus: an
+    address with any other scheme (`s3://…`, `arn:…`), or an empty one, has no exporter.
     """
-    if address.startswith(("s3://", "arn:", "http://", "https://")):
-        raise NotImplementedError(f"no exporter for {address} yet: only a local directory")
     directory = address.removeprefix("file://")
+    if not directory or _SCHEME.match(directory):
+        raise NotImplementedError(f"no exporter for {address!r} yet: only a local directory")
     return Offload(DirectoryExporter(directory), DIRECTORY_MAX_SIGNAL_BYTES, DirectoryPayloads(directory))
 
 

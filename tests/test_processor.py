@@ -1,7 +1,7 @@
 """`BatchProcessor`'s lifecycle: one test for each way through its states.
 
 Ready -> Retrying -> Ready            the worker retries on its own clock
-Ready | Retrying -> Draining -> Closed(lost=0)
+Ready | Retrying -> Draining -> Closed(lost=0)   once the exporter has shut down
 Retrying -> Draining -> Closed(lost=n)   the deadline passes
 any -> Closed(lost=n)                 the exporter raises
 """
@@ -149,7 +149,38 @@ def test_draining_ends_at_its_deadline_and_says_what_is_lost(caplog: pytest.LogC
         assert not await processor.force_flush(60), "a wait on a closed processor does not wait"
 
     asyncio.run(main())
-    assert "2 signal(s) were never written and are lost" in caplog.text
+    assert "2 signal(s) were never written and are lost: down" in caplog.text
+
+
+def test_a_drain_with_no_deadline_takes_the_first_one_it_is_given() -> None:
+    async def main() -> None:
+        numbered, destination = Numbered(), Destination()
+        processor = BatchProcessor(destination, retry_after=0.05)
+        destination.down = True
+        processor.emit(numbered(1)[0])
+        forever = asyncio.create_task(processor.shutdown())
+        await until(lambda: isinstance(processor.state, Draining))
+        forever.cancel()  # as a run that is stopped cancels whoever was waiting
+        assert not await asyncio.wait_for(processor.shutdown(0.2), timeout=5)
+        assert processor.state == Closed(lost=1)
+
+    asyncio.run(main())
+
+
+def test_shutdown_returns_once_the_exporter_has_shut_down() -> None:
+    class SlowToClose(Destination):
+        def shutdown(self) -> None:
+            time.sleep(0.3)  # as one that sends what it has buffered, or closes a connection
+            super().shutdown()
+
+    async def main() -> None:
+        numbered, destination = Numbered(), SlowToClose()
+        processor = BatchProcessor(destination)
+        processor.emit(numbered(1)[0])
+        assert await processor.shutdown(5)
+        assert destination.is_shut_down and processor.state == Closed(lost=0)
+
+    asyncio.run(main())
 
 
 def test_shutdown_ends_at_its_deadline_though_an_export_never_returns() -> None:

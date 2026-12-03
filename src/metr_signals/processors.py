@@ -78,9 +78,10 @@ class Draining:
 
 @dataclasses.dataclass(frozen=True)
 class Closed:
-    """The end. The worker has stopped and the destination is closed. `lost` signals were
-    emitted and never written: 0 unless the deadline passed, the exporter broke, or signals
-    were emitted after shutdown began."""
+    """The end. The worker has closed the destination and stopped, unless it is inside a call to
+    the exporter that did not return by a second after the deadline. `lost` signals were emitted
+    and never written: 0 unless the deadline passed, the exporter broke, or signals were emitted
+    after shutdown began."""
 
     lost: int
 
@@ -102,16 +103,21 @@ class BatchProcessor:
         Retrying   `retry_at` comes                     Retrying or Ready   exports the queue again
         Ready,     shutdown(timeout), or the            Draining            exports what is queued,
         Retrying   interpreter exits                                        retrying as before
-        Draining   the queue is empty                   Closed(lost=0)      closes the exporter, stops
-        Draining   `deadline` passes                    Closed(lost=n)      the same
-        any        the exporter raises                  Closed(lost=n)      the same
-        Draining,  shutdown again                       no change           (the first deadline stands)
-        Closed
+        Draining   the queue is empty                   Closed(lost)        closes the exporter, stops
+        Draining   `deadline` passes                    Closed(lost)        the same
+        any        the exporter raises                  Closed(lost)        the same
+        Draining,  shutdown again                       no change           (the first deadline stands; a
+        Closed                                                              drain with none takes this one)
         Draining,  a signal is emitted                  no change           does not take it: it is lost,
         Closed                                                              and counted in `lost`
 
     Every state leads to `Closed`, and `Closed` leads nowhere. `lost` counts every signal that
-    was emitted and neither written nor refused.
+    was emitted and neither written nor refused: those left in the queue and those not taken.
+
+    Signals reach the exporter in the order they were emitted, and one that failed goes again
+    ahead of everything emitted after it. Order at the destination is then the exporter's to
+    keep: one that fails a signal and takes a later signal of the same batch has them out of
+    order (the directory's exporter never does; a bus that answers for each entry can).
     """
 
     def __init__(
@@ -126,6 +132,7 @@ class BatchProcessor:
         self._queue: deque[tuple[int, Signal]] = deque()
         self._next = 0
         self._not_taken = 0  # emitted after shutdown began
+        self._last_error = ""  # why the last export left signals unwritten, if it did
         self._warned_at = 0.0
         self._refused = 0  # since refusals were last reported
         self._last_refused = ""
@@ -189,6 +196,9 @@ class BatchProcessor:
                     self._state = Draining(deadline)
                 case Retrying(retry_at=retry_at):
                     self._state = Draining(deadline, retry_at)
+                case Draining(deadline=None, retry_at=retry_at) if deadline is not None:
+                    # A drain with no deadline takes the first one it is given, so it can end.
+                    self._state = Draining(deadline, retry_at)
                 case Draining() | Closed():
                     pass
             self._changed.notify_all()
@@ -222,17 +232,21 @@ class BatchProcessor:
                 self._exported(batch, failures)
                 self._say()
         finally:
-            with self._changed:
-                if not isinstance(self._state, Closed):
-                    # Only an exporter that raised gets here: it may return failures, never raise.
-                    self._close()
-                self._changed.notify_all()
-            self._say()
-            atexit.unregister(self._at_exit)
-            self.exporter.shutdown()
+            # The drain is over, or the exporter raised (it may return failures, never raise).
+            # The destination is closed before the state says `Closed`, so a `shutdown` that has
+            # returned has nothing still to write.
+            try:
+                self.exporter.shutdown()
+            finally:
+                with self._changed:
+                    if not isinstance(self._state, Closed):
+                        self._close()
+                    self._changed.notify_all()
+                self._say()
+                atexit.unregister(self._at_exit)
 
     def _next_batch(self) -> list[tuple[int, Signal]] | None:
-        """Wait until there is something to export and it is time to. None once the state is `Closed`."""
+        """Wait until there is something to export and it is time to. None when the worker is to stop."""
         with self._changed:
             while True:
                 now = time.monotonic()
@@ -253,7 +267,6 @@ class BatchProcessor:
                         wake_at = retry_at
                     case Draining(deadline=deadline, retry_at=retry_at):
                         if not self._queue or (deadline is not None and now >= deadline):
-                            self._close()
                             return None
                         if now >= retry_at:
                             return list(self._queue)
@@ -269,6 +282,7 @@ class BatchProcessor:
         reason = next(iter(again.values()), "")
         now = time.monotonic()
         with self._changed:
+            self._last_error = reason
             for _ in batch:
                 self._queue.popleft()
             self._queue.extendleft(reversed([entry for entry in batch if entry[1].id in again]))
@@ -306,7 +320,8 @@ class BatchProcessor:
         if self._refused:
             self._say_refusals(time.monotonic())
         if self._state.lost:
-            self._to_say.append((logging.ERROR, f"{self._state.lost} signal(s) were never written and are lost"))
+            why = f": {self._last_error}" if self._last_error else ""
+            self._to_say.append((logging.ERROR, f"{self._state.lost} signal(s) were never written and are lost{why}"))
 
     def _say_refusals(self, now: float) -> None:
         message = f"{self._refused} signal(s) refused and dropped, the last {self._last_refused}"

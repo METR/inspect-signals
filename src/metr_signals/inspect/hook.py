@@ -178,8 +178,9 @@ class SignalHooks(Hooks):
 
     @override
     async def on_before_model_generate(self, data: BeforeModelGenerate) -> None:
-        # Inspect awaits this before every model call, so here a sample stops while signals
-        # cannot be written.
+        # Inspect awaits this before every attempt at a generation, so here a sample stops while
+        # signals cannot be written. It does not await it for a provider-native compaction
+        # request (`Model.compact`), which is therefore not held.
         await self._hold_until_written()
 
     @override
@@ -256,5 +257,7 @@ class SignalHooks(Hooks):
             kept.clear()
         self._no_exporter = None
         if self._processor is not None:
-            processor, self._processor = self._processor, None
-            await processor.shutdown(self.shutdown_seconds)
+            # Kept until it has shut down. When a run is stopped, Inspect cancels this call and
+            # makes it again where it cannot be cancelled, and that second call does the waiting.
+            await self._processor.shutdown(self.shutdown_seconds)
+            self._processor = None

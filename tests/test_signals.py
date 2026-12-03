@@ -331,7 +331,13 @@ def test_a_held_run_can_be_stopped(tmp_path: Path, held_by: dict[str, str]) -> N
         return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")  # user and system time
 
     # Run in `tmp_path`, so the relative directory above is one a file is in the way of.
-    run = subprocess.Popen([sys.executable, "-m", "tests.run_small", str(tmp_path / "logs")], cwd=tmp_path, env=env)
+    run = subprocess.Popen(
+        [sys.executable, "-m", "tests.run_small", str(tmp_path / "logs")],
+        cwd=tmp_path,
+        env=env,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
     try:
         deadline = time.monotonic() + 90
         while not (notes / "solver-ran").exists():
@@ -347,12 +353,16 @@ def test_a_held_run_can_be_stopped(tmp_path: Path, held_by: dict[str, str]) -> N
         # Ctrl-C ends it. The hold is a wait that can be cancelled, and the end of the run gives
         # the unwritten signals the shutdown time (two seconds here) and no more.
         run.send_signal(os_signal.SIGINT)
-        run.wait(timeout=30)
+        said, _ = run.communicate(timeout=30)
     finally:
         if run.poll() is None:
             run.kill()
             run.wait()
     assert not (notes / "model-called").exists()
+    # The run's end did that waiting: when the run returned, its processor had closed. (There is
+    # no processor for an address with no exporter.)
+    left = "[]" if "no-exporter" in held_by["METR_SIGNALS_TO"] else "['Closed']"
+    assert f"processors when the run returned: {left}" in said
 
 
 @pytest.mark.parametrize("limit", ["working_limit", "time_limit"])
@@ -411,7 +421,8 @@ def test_signals_that_cannot_be_written_from_the_middle_of_a_sample(
         log_dir=str(tmp_path / "logs"),
         log_format="eval",
         display="none",
-        **{limit: LIMIT},
+        working_limit=LIMIT if limit == "working_limit" else None,
+        time_limit=LIMIT if limit == "time_limit" else None,
     )
     assert logs[0].status == "success"
     (destination,) = destinations

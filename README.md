@@ -11,7 +11,7 @@ A signal is a CloudEvents 1.0 event. Its keys are defined in METR's [event spec]
 ```
 uv sync
 just demo    # a scripted eval with the hook on; prints each signal as it is written
-just test    # 35 tests, about two minutes
+just test    # 38 tests, about two minutes
 ```
 
 `just demo` prints one line per signal while the eval runs: the stream, the signal's number in it, its type, and what it is about. Each sample's `slow_double` tool call takes three seconds, and its first signal is on screen for all of them:
@@ -139,7 +139,9 @@ For a local directory the hook builds `BatchProcessor(Offload(DirectoryExporter,
 - `Offload` passes a signal on unless its JSON is over the limit, in which case it stores `data` first and passes the signal on with `dataref` and `datasha256` in its place.
 - `BatchProcessor` is a queue and one worker thread between `emit` and `export`. `emit` adds to the queue and returns; the thread is the only caller of the exporter.
 
-One difference from OpenTelemetry's batch processor: this one keeps a signal whose failure is retriable, in order with those emitted after it, and exports it again every second until it is written. OpenTelemetry's drops it. A signal the destination refuses is logged and dropped.
+One difference from OpenTelemetry's batch processor: this one keeps a signal whose failure is retriable and exports it again every second, ahead of everything emitted after it, until it is written. OpenTelemetry's drops it. A signal the destination refuses is logged and dropped.
+
+Signals reach the exporter in the order they were emitted. Order at the destination is then the exporter's to keep. The directory's exporter fails a signal only together with every signal after it in the batch, so a stream is written in order. A destination that can fail one signal of a batch and take the ones after it (EventBridge answers for each entry) has them out of order, and its reader orders a stream by `sequence`.
 
 ### The processor's lifecycle
 
@@ -151,11 +153,11 @@ stateDiagram-v2
     Retrying --> Retrying: a second later, still failing
     Ready --> Draining: shutdown(timeout), or the program exits
     Retrying --> Draining: shutdown(timeout), or the program exits
-    Draining --> Closed: the queue is empty (lost = 0)
-    Draining --> Closed: the deadline passes (lost = n)
-    Ready --> Closed: the exporter raises (lost = n)
-    Retrying --> Closed: the exporter raises (lost = n)
-    Draining --> Closed: the exporter raises (lost = n)
+    Draining --> Closed: the queue is empty
+    Draining --> Closed: the deadline passes
+    Ready --> Closed: the exporter raises
+    Retrying --> Closed: the exporter raises
+    Draining --> Closed: the exporter raises
     Closed --> [*]
 ```
 
@@ -163,29 +165,32 @@ stateDiagram-v2
 |---|---|
 | `Ready` | The destination took the last export. What is queued is exported at once. |
 | `Retrying` | The last export failed in a way worth retrying. The worker exports the queue again every second, on its own clock: no signal and no waiter has to prompt it. |
-| `Draining` | `shutdown` was called. No new signal is taken. The worker keeps exporting until the queue is empty or the deadline passes. |
-| `Closed` | The end. `lost` is how many signals were emitted and never written: 0 unless the deadline passed, the exporter raised, or signals were emitted after shutdown began. |
+| `Draining` | `shutdown` was called. No new signal is taken. The worker keeps exporting until the queue is empty or the deadline passes, then calls the exporter's own `shutdown`. |
+| `Closed` | The end. `lost` is how many signals were emitted and never written: those still queued when the deadline passed or the exporter raised, and those emitted after shutdown began. The loss is logged with the destination's last error. |
 
 Every state leads to `Closed` and nothing leaves it. The states are a closed type in `processors.py` (`Ready | Retrying | Draining | Closed`), and `BatchProcessor`'s docstring has the full table of transitions.
 
-- **`shutdown(timeout)`** always ends: at the deadline if the destination is still down, and a second after it if the worker is inside an export that does not return.
-- **A second `shutdown`** changes nothing; the first deadline stands.
-- **A program that exits without calling `shutdown`** gets five seconds at interpreter exit to write what is queued, as OpenTelemetry's and Sentry's SDKs do.
+- **`shutdown(timeout)`** always ends: at the deadline if the destination is still down, and a second after it if the worker is inside a call to the exporter that does not return. When it returns, the exporter's own `shutdown` has run.
+- **A second `shutdown`** changes nothing; the first deadline stands. The one exception is a drain that had no deadline, which takes the first one it is given.
+- **A program that exits without calling `shutdown`** gets five seconds at interpreter exit to write what is queued, as OpenTelemetry's and Sentry's SDKs do. A drain already under way keeps its own deadline, and each processor still open gets its time in turn.
 - **An exporter that raises**, where it should return failures, closes the processor at once. Kafka, OpenTelemetry and Sentry catch everything at the top of their worker loop and carry on; this one stops, and the hook then holds the run.
 
 The shape comes from systems that do this in production: the states from gRPC's channel connectivity (`READY`, `TRANSIENT_FAILURE`, `SHUTDOWN`) and Kafka's transaction manager, which write theirs out; the drain-until-a-deadline-then-count-what-is-left rule from Kafka's `close(timeout)`; the interface from OpenTelemetry. Notes with links: `inspect-notes/results-v2/signals/research-processor-lifecycle.md`.
 
 ## What the hook does when signals cannot be written
 
-Inspect awaits a hook before every model call (`on_before_model_generate`). There the hook awaits `force_flush()` with no timeout. It waits nowhere else.
+Inspect awaits a hook before every attempt at a model generation, retries included (`on_before_model_generate`). There the hook awaits `force_flush()` with no timeout. It waits nowhere else.
+
+The hold is the one Inspect's own hard pause makes (`inspect ctl pause --now`, [design](https://github.com/METR/inspect_ai/blob/89dafbcb6af4a192307f13c8dca53cf1dbc5b1b0/design/ctl/pause-resume.md)): samples stop at their next model call, calls under way finish, held time is not working time, and the time limit keeps running.
 
 - When a model is called, every signal emitted before that wait began is written. The call's own signals (its messages and its in-progress event) are emitted after the wait, and the sample's next wait covers them.
+- A provider-native compaction request ([`Model.compact`](https://github.com/METR/inspect_ai/blob/89dafbcb6af4a192307f13c8dca53cf1dbc5b1b0/src/inspect_ai/model/_model.py#L1530), which Inspect's `CompactionNative` uses) is not held: Inspect makes it without awaiting the hook. The generation after it is held. Inspect's hard pause does hold it ([`wait_generate_dispatch`](https://github.com/METR/inspect_ai/blob/89dafbcb6af4a192307f13c8dca53cf1dbc5b1b0/src/inspect_ai/_control/pause.py#L620)).
 - Model calls and tool calls already under way run to their end, and their signals wait in memory.
 - The processor logs the destination's error when it starts failing and every 60 seconds after. Each held sample logs that it is held, every 60 seconds, so its own record shows it.
 - When an export succeeds, every waiting sample goes on. The wait does not give up.
-- Time spent held is waiting, not working: the wait is inside Inspect's `suspend_working_limit()`, so it is not charged to a sample's `working_limit`. A sample's `time_limit` is clock time and keeps running, so a sample whose time limit passes while it is held ends with that limit, without another model call.
-- A value of `METR_SIGNALS_TO` there is no exporter for holds the run the same way, since nothing can be written. So does a processor that closed because its exporter raised.
-- At the end of a run the hook shuts the processor down with a 30-second deadline. Signals still unwritten then are lost, the loss is logged, and the run ends. Ctrl-C on a held run therefore ends it within that time.
+- Time spent held is waiting, not working: the wait is inside Inspect's `suspend_working_limit()`, so it is not charged to a sample's `working_limit`. A sample's `time_limit` is clock time and keeps running, so a sample whose time limit passes while it is held ends with that limit, without another model call. So does a model call's `timeout`, which is the time its retries may take: after a hold longer than that, the call gets one attempt.
+- A value of `METR_SIGNALS_TO` there is no exporter for holds the run the same way, since nothing can be written: anything with a scheme other than `file://` (`s3://…`, `arn:…`), or an empty value. So does a processor that closed because its exporter raised.
+- At the end of a run the hook shuts the processor down with a 30-second deadline. Signals still unwritten then are lost, the loss is logged, and the run ends. Ctrl-C on a held run therefore ends it within that time, with the processor closed when `eval()` returns.
 
 What does not hold a run: a signal the destination refuses (dropped, so its stream has a gap in `sequence`), and a fault in the hook itself (Inspect logs a hook's error and carries on).
 
@@ -219,22 +224,24 @@ Each test in `tests/test_signals.py` runs a scripted eval (no provider is called
 | Samples that go the ways a real run can, with `log_images` on and off | A sandbox whose setup script fails, so Inspect calls no attempt hook for the sample; an image in the input; a tool result that is half a surrogate pair, which UTF-8 cannot hold. |
 | A run whose signals cannot be written | The first sample reaches its first model call and stays there, with no model call made. When the directory can be written the run goes on by itself, and ends with every signal written. |
 | Signals that cannot be written from the middle of a sample, twice | The destination goes down for four seconds inside a tool call, and each sample has a limit of three. When a model is called, every signal emitted before the hook's wait for that call is written. With a `working_limit` both samples go on after the outage and finish. With a `time_limit` both end with that limit, still held. Either way the rebuilt log is the same and each sample's record says it was held. |
-| A held run can be stopped, three times | Held by an unwritable directory, by an address there is no exporter for, and by an exporter that raises. The held run uses under a second of CPU in three seconds, and Ctrl-C ends it. |
+| A held run can be stopped, three times | Held by an unwritable directory, by an address there is no exporter for, and by an exporter that raises. The held run uses under a second of CPU in three seconds, and Ctrl-C ends it, with its processor closed when the run returns. |
 | Signals under a Hawk job | `job`, `dataclassification`, and the `source` and `type` prefixes the bus will hold a runner to; `source` within EventBridge's 128 characters. |
 | Imports | `import metr_signals` does not import Inspect. |
 
-`tests/test_processor.py` has a test for each path through the processor's states: `Ready` to `Closed`; signals emitted while an export is running; `Retrying` on its own clock, with a refused signal dropped; `Draining` that finishes when the destination comes back in time; `Draining` that ends at its deadline and says what is lost; a `shutdown` whose export never returns; a program that exits without `shutdown`; an exporter that raises; and a destination that refuses every signal.
+`tests/test_processor.py` has a test for each path through the processor's states: `Ready` to `Closed`; signals emitted while an export is running; `Retrying` on its own clock, with a refused signal dropped; `Draining` that finishes when the destination comes back in time; `Draining` that ends at its deadline and says what is lost and why; a drain with no deadline that is given one; a `shutdown` that returns only once the exporter has shut down; a `shutdown` whose export never returns; a program that exits without `shutdown`; an exporter that raises; and a destination that refuses every signal.
 
-`tests/test_exporters.py` covers `Offload`; a write cut short at every byte position, after which nothing is lost and nothing is in the file twice; a disk that really fills (a file-size limit); and reading a directory whose payload is missing or altered, or whose last line is cut inside a character.
+`tests/test_exporters.py` covers which addresses are a local directory; `Offload`; a write cut short at every byte position, after which nothing is lost and nothing is in the file twice; a disk that really fills (a file-size limit); and reading a directory whose payload is missing or altered, or whose last line is cut inside a character.
 
 Also run on 2026-12-02, outside the test suite:
 
 - `metr-signals check`'s round trip over 10,338 recent production samples (1,333 log files from 245 eval sets, 8.2 million signals, the largest 46 MB): none differed. This ran on commit `3dd51ff`; the commits after it changed the live hook and where signals go, which the check does not use.
-- Three live runs against real providers with the hook on: a lead agent with a hand-off sub-agent, a sub-agent as a tool and parallel tool calls, on Claude Haiku 4.5 and on GPT-5 mini, and Claude Code through the sandbox bridge with Hawk's bounded-transcript setting. Each rebuilt log was the same as Inspect's, and every tool call and model call had a first signal written while it was in progress. Inspect awaited the hook once for every model call in all three (12, 10 and 5 calls in the last runs), Claude Code's through the bridge included, so that is where a bridge agent is held too.
+- Three live runs against real providers with the hook on (2026-12-03, on this code): a lead agent with a hand-off sub-agent, a sub-agent as a tool and parallel tool calls, on Claude Haiku 4.5 and on GPT-5 mini, and Claude Code through the sandbox bridge with Hawk's bounded-transcript setting. Each rebuilt log was the same as Inspect's, and every tool call and model call had a first signal written while it was in progress. Inspect awaited the hook once for every model call in all three (12, 10 and 5 calls), Claude Code's through the bridge included, so that is where a bridge agent is held too.
+- Two of those runs again with the destination down for 15 seconds from the run's third model call: the Haiku agents, and Claude Code through the bridge. No model call began during the outage after the one that started it (8 and 1 began after it), no model was called with an earlier signal unwritten, no signal was lost, and each rebuilt log was the same as Inspect's. The record of every sample that was held says so (3 of 3, and 1 of 2: Claude Code's other sample made no call after the outage began).
 
 ## Not done
 
 - No run on Hawk with this code. The runner needs an Inspect build with the two changes.
+- A provider-native compaction request is not held (see above). Holding it needs Inspect to await a hook there, or the hold to go through Inspect's own pause gate.
 - While a run is held, the calls already under way keep producing signals, and they wait in memory without limit.
 - The retry is every second, with no backoff. That suits a local directory; a network destination wants a growing delay (Kafka goes from 100 ms to 1 s, gRPC from 1 s to 120 s).
 - Turning a very large signal into JSON holds Python's interpreter lock (about 0.4 seconds for a 50 MB signal), so the worker thread stalls the run's event loop for that long.

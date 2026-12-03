@@ -264,12 +264,12 @@ def odd_task() -> Task:
     """Samples that go the ways a real run can: a sandbox whose setup script fails (Inspect then
     calls no attempt hooks for the sample), an image in the input, and a tool result that is not
     valid Unicode."""
-    with_image = [ContentText(text="read the whole note"), ContentImage(image=IMAGE)]
+    with_image = ChatMessageUser(content=[ContentText(text="read the whole note"), ContentImage(image=IMAGE)])
     return Task(
         dataset=[
             Sample(id="plain", input="read the whole note", target="5"),
             Sample(id="setup-fails", input="read the whole note", target="5", setup="echo broken >&2; exit 1"),
-            Sample(id="image", input=[ChatMessageUser(content=with_image)], target="5"),
+            Sample(id="image", input=[with_image], target="5"),
             Sample(id="torn-text", input="read the torn note", target="5"),
         ],
         solver=[use_tools(read_note()), generate()],

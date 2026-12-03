@@ -13,11 +13,24 @@ from typing import Any
 
 import pytest
 
-from metr_signals import DirectoryExporter, DirectoryPayloads, Offload, read_signals
+from metr_signals import DirectoryExporter, DirectoryPayloads, Offload, open_exporter, read_signals
 from tests.destinations import Destination, Numbered, n_of
 
 REPO = Path(__file__).parent.parent
 LIMIT = 2000
+
+
+def test_only_a_path_or_a_file_url_is_a_local_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    # An address meant for a bus or a bucket is never taken for a directory named like it.
+    for address in ["s3://bucket/signals", "S3://bucket/signals", "gs://bucket/signals", "arn:aws:events:bus", ""]:
+        with pytest.raises(NotImplementedError):
+            open_exporter(address)
+    assert list(tmp_path.iterdir()) == []
+
+    for address in ["signals", f"file://{tmp_path}/more", "./with:colon"]:
+        assert open_exporter(address).export(Numbered()(1)) == []
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["more", "signals", "with:colon"]
 
 
 def test_a_body_over_the_limit_goes_to_storage_and_the_reader_puts_it_back(tmp_path: Path) -> None:
