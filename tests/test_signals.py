@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import signal as os_signal
 import subprocess
 import sys
@@ -24,7 +25,7 @@ from inspect_ai.model import get_model
 from inspect_ai.util import CheckpointConfig, TurnInterval
 
 import metr_signals.inspect._registry  # noqa: F401  registers the hook when the package isn't installed
-from metr_signals import BatchProcessor, Exporter, Failure, Signal, exporters, read_signals
+from metr_signals import BatchProcessor, Exporter, Failure, Signal, decode_data, exporters, read_signals
 from metr_signals.inspect import check_log, hook, log_from_signals, logs_from_signals, signals_from_log
 from metr_signals.inspect.compare import compare_meaning, compare_stored
 from metr_signals.inspect.produce import IMAGE_REMOVED, name_of
@@ -136,12 +137,20 @@ def test_a_log_survives_signals_from_the_file_and_from_the_live_run(
     ran = next(i for i, s in enumerate(sample) if i > started and name_of(s) == "sandbox")
     assert started < ran < finished
 
+    # With one of those signals missing there is no log to rebuild, and the error names the stream.
+    # The same for the task's own stream: without its start, the log would hold no samples.
+    for lost in (echo[0], next(s for s in signals if name_of(s) == "task_start")):
+        with pytest.raises(ValueError, match=re.escape(f"never arrived for {lost.source}")):
+            log_from_signals([s for s in signals if s is not lost])
+
     # The task's NaN score and infinite metadata are in the files as JSON, in a signal's line or in
     # `data` that was moved to storage.
     payloads = [json.loads(path.read_bytes(), parse_constant=not_json) for path in live.glob("data/*.json")]
     assert any(
         '"$numberDouble":"NaN"' in json.dumps(each, separators=(",", ":")) for each in strict_lines(live) + payloads
     )
+    # That key around anything but a string is not a number, and comes back as it is.
+    assert decode_data({"$numberDouble": []}) == {"$numberDouble": []}
 
     lines = [line for path in live.glob("*.jsonl") for line in path.read_bytes().splitlines()]
     if max_signal_bytes:

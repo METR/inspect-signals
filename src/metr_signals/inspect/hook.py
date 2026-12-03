@@ -101,7 +101,12 @@ class SignalHooks(Hooks):
             try:
                 self._processor = open_processor(os.environ[TO_ENV])
             except NotImplementedError as error:
+                # Set before it is logged: a record logged during a sample becomes an Inspect
+                # event, which comes back here and has to find nothing left to do.
                 self._no_exporter = str(error)
+                logger.error(
+                    "signals are not being written, and the run will be held at its first model call: %s", error
+                )
         if self._processor is not None:
             for signal in signals:
                 self._processor.emit(signal)

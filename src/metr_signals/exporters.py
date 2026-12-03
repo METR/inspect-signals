@@ -103,7 +103,7 @@ class DirectoryExporter:
             try:
                 lines.append(signal.to_json().encode() + b"\n")
                 taken.append(signal)
-            except ValueError as error:
+            except (TypeError, ValueError) as error:
                 failures.append(Failure(signal, False, f"not JSON: {error}"))
 
         ends_last_line = b"\n" if self._unended else b""
@@ -175,8 +175,9 @@ class Offload:
     """An exporter in front of another, for a destination that limits a signal's size.
 
     A signal whose JSON is longer than `max_signal_bytes` has its `data` stored in `payloads`
-    first, and goes on without it, with `dataref` and `datasha256` in its place. Every other
-    signal passes through as it is.
+    first, and goes on without it, with `dataref` and `datasha256` in its place. One that is
+    still longer than that, or has no `data` to move, is refused, and so is one that is not
+    JSON. Every other signal passes through as it is.
     """
 
     def __init__(self, inner: Exporter, max_signal_bytes: int, payloads: PayloadStore) -> None:
@@ -188,8 +189,14 @@ class Offload:
         failures: list[Failure] = []
         out: list[Signal] = []
         for position, signal in enumerate(signals):
-            if signal.data is not None and self._too_long(signal):
-                data_bytes = signal.data_bytes()
+            try:
+                too_long = self._too_long(signal)
+                data_bytes = signal.data_bytes() if too_long and signal.data is not None else None
+            except (TypeError, ValueError) as error:
+                failures.append(Failure(signal, False, f"not JSON: {error}"))
+                continue
+            lighter = signal
+            if data_bytes is not None:
                 try:
                     lighter = signal.without_data(self.payloads.store(data_bytes), data_bytes)
                 except OSError as error:
@@ -197,11 +204,11 @@ class Offload:
                     reason = f"a payload could not be stored: {error}"
                     failures += [Failure(later, True, reason) for later in signals[position:]]
                     break
-                if self._too_long(lighter):
-                    failures.append(Failure(signal, False, f"over {self.max_signal_bytes} bytes without its data"))
-                    continue
-                signal = lighter
-            out.append(signal)
+                too_long = self._too_long(lighter)
+            if too_long:
+                failures.append(Failure(signal, False, f"over {self.max_signal_bytes} bytes without its data"))
+                continue
+            out.append(lighter)
         # In terms of the signals this exporter was given, which still have their `data`.
         given = {signal.id: signal for signal in signals}
         failures += [
@@ -210,10 +217,7 @@ class Offload:
         return failures
 
     def _too_long(self, signal: Signal) -> bool:
-        try:
-            return len(signal.to_json().encode()) > self.max_signal_bytes
-        except ValueError:
-            return False  # not JSON: for `inner` to refuse
+        return len(signal.to_json().encode()) > self.max_signal_bytes
 
     def shutdown(self) -> None:
         self.inner.shutdown()
@@ -238,10 +242,12 @@ class DirectoryReader:
         for path in sorted(self.directory.glob("*.jsonl")):
             with path.open("rb") as file:
                 for line in file:
-                    # An exporter that was killed mid-line leaves a last line with no end, and
-                    # one that ran out of disk leaves half a line it ended later. Neither is JSON
-                    # (part of a JSON object never is), and neither is a signal.
-                    if not line.endswith(b"\n") or not line.strip():
+                    # An exporter that was killed mid-line leaves a last line cut short, and one
+                    # that ran out of disk leaves half a line it ended later. A line cut short is
+                    # never JSON (part of a JSON object never is), so it is passed over below. A
+                    # whole line without its newline is a signal: the exporter counted it as
+                    # written, and was to supply the newline with its next write.
+                    if not line.strip():
                         continue
                     try:
                         yield Signal.from_json(line)
@@ -253,6 +259,11 @@ class DirectoryReader:
             yield signal
 
 
+def directory_of(address: str | Path) -> str:
+    """The local directory an address names: a path as it is, a `file://` URL without the scheme."""
+    return str(address).removeprefix("file://")
+
+
 def open_exporter(address: str) -> Exporter:
     """The exporter for an address: what takes a signal of any size and gets it to that destination.
 
@@ -260,7 +271,7 @@ def open_exporter(address: str) -> Exporter:
     the Signal Stream: an address with any other scheme (`s3://…`, `arn:…`), or an empty one, has
     no exporter.
     """
-    directory = address.removeprefix("file://")
+    directory = directory_of(address)
     if not directory or _SCHEME.match(directory):
         raise NotImplementedError(f"no exporter for {address!r} yet: only a local directory")
     return Offload(DirectoryExporter(directory), DIRECTORY_MAX_SIGNAL_BYTES, DirectoryPayloads(directory))
@@ -268,4 +279,4 @@ def open_exporter(address: str) -> Exporter:
 
 def read_signals(address: str | Path, payloads: bool = True) -> list[Signal]:
     """A local directory's signals, in the order they were written, `data` put back unless `payloads` is false."""
-    return list(DirectoryReader(str(address).removeprefix("file://")).signals(payloads))
+    return list(DirectoryReader(directory_of(address)).signals(payloads))

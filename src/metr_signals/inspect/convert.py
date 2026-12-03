@@ -63,6 +63,21 @@ def _in_index_order(signals: list[Signal], name: str) -> list[Any]:
     return [entries[i] for i in range(len(entries))]
 
 
+def _no_gaps(signals: list[Signal]) -> None:
+    """Raise unless each `source` among these signals counts 1, 2, 3 with nothing missing.
+
+    A stream has a gap where its destination refused a signal. A log rebuilt from the rest
+    would be short an event, or a sample, with nothing to say so.
+    """
+    numbers: dict[str, set[int]] = {}
+    for signal in signals:
+        numbers.setdefault(signal.source, set()).add(int(signal.sequence))
+    for source, seen in numbers.items():
+        missing = [n for n in range(1, max(seen) + 1) if n not in seen]
+        if missing:
+            raise ValueError(f"signals {missing[:5]} never arrived for {source}")
+
+
 def final_events(signals: list[Signal]) -> list[Event]:
     """A sample's events as the log holds them, from that sample's signals alone.
 
@@ -70,7 +85,10 @@ def final_events(signals: list[Signal]) -> list[Event]:
     Inspect event it keeps the place of the first signal and the `data` of the last, since an event
     is written when it is recorded and again when it completes. Then it puts the conversation
     back into the model events.
+
+    Raises if the sample's stream has a gap.
     """
+    _no_gaps(signals)
     signals = sorted(signals, key=lambda s: s.sequence)
     retried = [i for i, s in enumerate(signals) if name_of(s) == "sample_attempt_end" and _data(s)["will_retry"]]
     last_attempt = signals[retried[-1] + 1 :] if retried else signals
@@ -101,6 +119,8 @@ def logs_from_signals(signals: Iterable[Signal]) -> list[EvalLog]:
 
     A restarted runner is a new source with its own numbering, so `sequence` cannot order one
     attempt against another. The order the signals are given in (the order they were written) does.
+
+    Raises if a stream a log is rebuilt from has a gap.
     """
     by_subject: dict[str, list[Signal]] = {}
     for signal in signals:
@@ -119,6 +139,7 @@ def log_from_signals(signals: Iterable[Signal]) -> EvalLog:
 
 
 def _task_log(task: list[Signal], by_subject: dict[str, list[Signal]]) -> EvalLog:
+    _no_gaps(task)  # each sample's own stream is checked by `final_events`
     log = EvalLog.model_validate(_data([s for s in task if name_of(s) == "task_end"][-1])["log"])
 
     # Each attempt at the task has its own eval id; the task's start signals give their order.

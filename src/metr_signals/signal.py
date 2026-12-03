@@ -95,8 +95,9 @@ def encode_data(value: Any) -> Any:
 
 def decode_data(value: Any) -> Any:
     if isinstance(value, dict):
-        if len(value) == 1 and value.get(NUMBER_DOUBLE) in _NON_FINITE:
-            return _NON_FINITE[value[NUMBER_DOUBLE]]
+        number = value.get(NUMBER_DOUBLE)
+        if len(value) == 1 and isinstance(number, str) and number in _NON_FINITE:
+            return _NON_FINITE[number]
         return {key: decode_data(item) for key, item in value.items()}
     if isinstance(value, list):
         return [decode_data(item) for item in value]

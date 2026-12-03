@@ -137,7 +137,7 @@ class PayloadStore(Protocol):  # the interface of AWS's payload-offloading libra
 For a local directory the hook builds `BatchProcessor(Offload(DirectoryExporter, 1 MB, DirectoryPayloads))`:
 
 - `DirectoryExporter` appends each signal as a line.
-- `Offload` passes a signal on unless its JSON is over the limit, in which case it stores `data` first and passes the signal on with `dataref` and `datasha256` in its place.
+- `Offload` passes a signal on unless its JSON is over the limit, in which case it stores `data` first and passes the signal on with `dataref` and `datasha256` in its place. It refuses a signal that is still over the limit then, or has no `data` to move, and one that is not JSON.
 - `BatchProcessor` is a queue and one worker thread between `emit` and `export`. `emit` adds to the queue and returns; the thread is the only caller of the exporter.
 
 One difference from OpenTelemetry's batch processor: this one keeps a signal whose failure is retriable and exports it again every second, ahead of everything emitted after it, until it is written. OpenTelemetry's drops it. A signal the destination refuses is logged and dropped.
@@ -198,7 +198,7 @@ What does not hold a run: a signal the destination refuses (dropped, so its stre
 Other things that can go wrong with a local directory:
 
 - **The disk fills in the middle of a write.** The file is left with half a line. The exporter reports the signals whose lines are not whole in the file, ends the half line before its next write, and the reader passes over it. No signal is written twice.
-- **The process is killed.** A last line with no end is passed over by the reader.
+- **The process is killed.** A last line cut short is passed over by the reader. One that lacks only its newline is a whole signal, and is read.
 
 ## The Inspect it runs on
 

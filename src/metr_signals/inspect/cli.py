@@ -19,7 +19,7 @@ from pathlib import Path
 
 from inspect_ai.log import read_eval_log, write_eval_log
 
-from metr_signals.exporters import open_exporter, read_signals
+from metr_signals.exporters import directory_of, open_exporter, read_signals
 from metr_signals.inspect.check import check_log
 from metr_signals.inspect.compare import compare_meaning
 from metr_signals.inspect.convert import logs_from_signals, signals_from_log
@@ -48,13 +48,17 @@ def _line(signal: Signal) -> str:
 
 
 def _show(directory: str, follow: bool) -> None:
-    shown = 0
+    directory = directory_of(directory)
+    # By id, not by how many: the files are read in name order, so a line added to an earlier
+    # file comes before lines already printed.
+    shown: set[str] = set()
     while True:
         # The lines alone: `data` that was moved to storage is not fetched to print a line about it.
         signals = read_signals(directory, payloads=False) if Path(directory).exists() else []
-        for signal in signals[shown:]:
-            print(_line(signal), flush=True)
-        shown = len(signals)
+        for signal in signals:
+            if signal.id not in shown:
+                shown.add(signal.id)
+                print(_line(signal), flush=True)
         if not follow:
             return
         time.sleep(0.2)

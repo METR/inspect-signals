@@ -84,11 +84,27 @@ def test_offload_reports_failures_as_the_signals_it_was_given(tmp_path: Path) ->
     assert [signal.dataref is not None for signal in destination.took] == [False, True, False]
 
 
-def test_a_signal_too_long_even_without_its_data_is_refused(tmp_path: Path) -> None:
-    exporter = Offload(DirectoryExporter(tmp_path), 100, DirectoryPayloads(tmp_path))
-    (signal,) = Numbered()(1)
-    (failure,) = exporter.export([signal])
-    assert failure.signal == signal and not failure.retriable
+def test_signals_too_long_without_their_data_or_not_json_are_refused(tmp_path: Path) -> None:
+    first, long_subject, no_data, a_set, last = Numbered()(5)
+    # Over the limit with its `data` moved to storage, over it with no `data` to move, and
+    # holding a value JSON has no form for.
+    long_subject = long_subject.model_copy(update={"subject": "s" * LIMIT})
+    no_data = no_data.model_copy(update={"subject": "s" * LIMIT, "data": None})
+    a_set = a_set.model_copy(update={"data": {"n": 3, "seen": {1, 2}}})
+    signals = [first, long_subject, no_data, a_set, last]
+
+    exporter = Offload(DirectoryExporter(tmp_path), LIMIT, DirectoryPayloads(tmp_path))
+    failures = exporter.export(signals)
+    assert [(failure.signal, failure.retriable) for failure in failures] == [(each, False) for each in signals[1:4]]
+    exporter.shutdown()
+    # The signals around them are written.
+    assert n_of(read_signals(tmp_path)) == [0, 4]
+
+    # The directory's exporter refuses what is not JSON with nothing in front of it, too.
+    alone = DirectoryExporter(tmp_path / "alone")
+    assert [(failure.signal, failure.retriable) for failure in alone.export([first, a_set, last])] == [(a_set, False)]
+    alone.shutdown()
+    assert n_of(read_signals(tmp_path / "alone")) == [0, 4]
 
 
 class CutOnce(DirectoryExporter):
@@ -158,7 +174,7 @@ def test_reading_a_signal_whose_payload_is_missing_or_not_the_one_stored(tmp_pat
     assert [signal.data for signal in read_signals(tmp_path, payloads=False)] == [None]
 
 
-def test_reading_a_file_with_a_line_cut_inside_a_character(tmp_path: Path) -> None:
+def test_reading_a_file_with_a_line_cut_short_or_lacking_only_its_newline(tmp_path: Path) -> None:
     numbered = Numbered()
     exporter = DirectoryExporter(tmp_path)
     assert exporter.export(numbered(1)) == []
@@ -178,3 +194,11 @@ def test_reading_a_file_with_a_line_cut_inside_a_character(tmp_path: Path) -> No
     (next_file,) = (tmp_path / "next").glob("*.jsonl")
     path.write_bytes(whole + cut + b"\n" + next_file.read_bytes())
     assert n_of(read_signals(tmp_path)) == [0, 1]
+
+    # Whole but for its newline, as by an exporter that ran out of room right there and was then
+    # killed: it had counted the signal as written. One byte shorter, the line is not a signal.
+    second = next_file.read_bytes().removesuffix(b"\n")
+    path.write_bytes(whole + second)
+    assert n_of(read_signals(tmp_path)) == [0, 1]
+    path.write_bytes(whole + second[:-1])
+    assert n_of(read_signals(tmp_path)) == [0]
