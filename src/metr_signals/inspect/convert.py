@@ -5,18 +5,25 @@ from __future__ import annotations
 from collections.abc import Iterator
 from pathlib import Path
 
-from inspect_ai.log import read_eval_log, read_eval_log_sample, read_eval_log_sample_summaries
+from inspect_ai.log import EvalLog, read_eval_log, read_eval_log_sample, read_eval_log_sample_summaries
 
 from metr_signals.inspect.produce import InspectSignals, SampleEvents, log_producer
 from metr_signals.signal import Signal
 
 
+def log_header(path: str | Path) -> EvalLog:
+    """An `.eval` log's header. Raises for any other format: a `.json` log's header read has no `reductions`."""
+    if not str(path).endswith(".eval"):
+        raise ValueError(f"{path} is not an .eval log, the only format that is converted")
+    return read_eval_log(str(path), header_only=True)
+
+
 def signals_from_log(path: str | Path, job: str | None = None) -> Iterator[Signal]:
-    """Every signal a finished log holds: task start, each sample's events and end, task end.
+    """Every signal a finished `.eval` log holds: task start, each sample's events and end, task end.
 
     `job` is the Hawk job the log belongs to, if it has one; Inspect does not know.
     """
-    header = read_eval_log(str(path), header_only=True)
+    header = log_header(path)
     spec = header.eval
     signals = InspectSignals(log_producer(spec.eval_id, job), spec.run_id, spec.eval_set_id)
     yield signals.task_start(spec, header.plan)
