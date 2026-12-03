@@ -1,4 +1,4 @@
-"""A signal: a CloudEvents 1.0 event, as METR's event spec defines it. Nothing here imports Inspect."""
+"""Signals, as the event spec defines them: https://docs.google.com/document/d/1vBdi5TeEicJO2NdFirj_nPfSA5ME8WIBJi8RZinN8Dk/edit"""
 
 from __future__ import annotations
 
@@ -8,9 +8,9 @@ import math
 import re
 import uuid
 from collections import defaultdict
-from typing import Annotated, Any, Literal
+from typing import Any
 
-import pydantic
+from metr_signals import _signal_model
 
 DEFAULT_COMPARTMENT = "default"
 _ID_NAMESPACE = uuid.UUID("5d0e7c1e-3f0a-4a57-9a56-2f1d1c3c8a10")
@@ -19,25 +19,8 @@ _NON_FINITE = {"NaN": math.nan, "Infinity": math.inf, "-Infinity": -math.inf}
 _LONE_SURROGATE = re.compile("[\ud800-\udfff]")
 
 
-class Signal(pydantic.BaseModel, frozen=True):
-    """The spec's attributes, around `data`: the event in its source's own format."""
-
-    specversion: Literal["1.0"] = "1.0"
-    id: str
-    source: str
-    # Ten digits, zero-padded, because CloudEvents compares it as text.
-    sequence: Annotated[str, pydantic.Field(pattern=r"^\d{10}$")]
-    type: str
-    time: str
-    compartment: str
-    dataschema: str | None = None
-    subject: str | None = None
-    job: str | None = None
-    originid: str | None = None
-    causationid: str | None = None
-    dataref: str | None = None
-    datasha256: str | None = None
-    data: dict[str, Any] | None = None
+class Signal(_signal_model.Signal):
+    """The attributes `signal.openapi.yaml` defines (`just generate` writes the model from it), and their JSON form."""
 
     def to_json(self) -> str:
         """One line of strict JSON. Raises `ValueError` or `TypeError` if `data` holds what JSON cannot.
@@ -66,7 +49,7 @@ def encode_data(value: Any) -> Any:
         return {_NUMBER_DOUBLE: "NaN" if math.isnan(value) else "Infinity" if value > 0 else "-Infinity"}
     if isinstance(value, dict):
         return {key: encode_data(item) for key, item in value.items()}
-    if isinstance(value, list):
+    if isinstance(value, (list, tuple)):
         return [encode_data(item) for item in value]
     return value
 
@@ -105,6 +88,8 @@ class Producer:
         dataschema: str | None = None,
         originid: str | None = None,
     ) -> Signal:
+        if isinstance(time, datetime.datetime) and time.utcoffset() is None:
+            raise ValueError("a signal's time needs a UTC offset: RFC 3339 has no local time")
         source = f"{self.source_start}/{stream}"
         self._sent[source] += 1
         sequence = f"{self._sent[source]:010d}"

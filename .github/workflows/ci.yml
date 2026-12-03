@@ -20,7 +20,7 @@ jobs:
       matrix:
         include:
           - task: lint
-            run: uv run ruff check . && uv run ruff format --check .
+            run: uv run ruff check . && uv run ruff format --check . && uv run datamodel-codegen --check
           - task: typecheck
             run: uv run basedpyright
           - task: test
