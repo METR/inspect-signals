@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import os
 from typing import Any
 
@@ -10,7 +11,14 @@ from inspect_ai import Epochs, Task
 from inspect_ai.dataset import Sample
 from inspect_ai.event import Timeline, TimelineEvent, TimelineSpan
 from inspect_ai.log import transcript
-from inspect_ai.model import ChatCompletionChoice, ChatMessageAssistant, ModelOutput
+from inspect_ai.model import (
+    ChatCompletionChoice,
+    ChatMessageAssistant,
+    ChatMessageUser,
+    ContentImage,
+    ContentText,
+    ModelOutput,
+)
 from inspect_ai.scorer import Score, Target, includes, match, mean, scorer
 from inspect_ai.scorer import score as score_now
 from inspect_ai.solver import TaskState, generate, solver, system_message, use_tools
@@ -182,4 +190,48 @@ def small_task() -> Task:
         dataset=[Sample(id="q1", input="add 2 and 3", target="5"), Sample(id="q2", input="add 20 and 22", target="42")],
         solver=[system_message(SYSTEM), use_tools(add(), slow_double()), generate()],
         scorer=includes(),
+    )
+
+
+IMAGE = "data:image/png;base64," + base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"pixels" * 40).decode()
+
+
+@tool
+def read_note():
+    async def execute(name: str) -> str:
+        """Read a note.
+
+        Args:
+            name: which note
+        """
+        # Half of a surrogate pair is text that cannot be UTF-8. A tool can return it.
+        return "half an emoji: \ud83d" if name == "torn" else "plain text"
+
+    return execute
+
+
+def scripted_odd(input: list[Any], tools: list[Any], tool_choice: Any, config: Any) -> ModelOutput:
+    if any(message.role == "tool" for message in input):
+        return ModelOutput.from_content("mockllm/model", "done: 5")
+    question = next(message.text for message in input if message.role == "user")
+    name = "torn" if "torn" in question else "whole"
+    call = ToolCall(id="call_note", function="read_note", arguments={"name": name})
+    message = ChatMessageAssistant(content="reading", tool_calls=[call])
+    return ModelOutput(model="mockllm/model", choices=[ChatCompletionChoice(message=message, stop_reason="tool_calls")])
+
+
+def odd_task() -> Task:
+    """Samples that go the ways a real run can: a sandbox whose setup script fails (Inspect then calls
+    no attempt hook for the sample), an image in the input, and a tool result that is not valid Unicode."""
+    with_image = ChatMessageUser(content=[ContentText(text="read the whole note"), ContentImage(image=IMAGE)])
+    return Task(
+        dataset=[
+            Sample(id="plain", input="read the whole note", target="5"),
+            Sample(id="setup-fails", input="read the whole note", target="5", setup="echo broken >&2; exit 1"),
+            Sample(id="image", input=[with_image], target="5"),
+            Sample(id="torn-text", input="read the torn note", target="5"),
+        ],
+        solver=[use_tools(read_note()), generate()],
+        scorer=includes(),
+        sandbox="local",
     )

@@ -35,6 +35,8 @@ Installing the package registers an Inspect hook, `metr_signals/signals`. It is 
 
 - **When.** A signal is written when Inspect records an event, in progress or not, and again when the event completes. A tool call's first signal is in the file before the tool has run.
 - **`METR_SIGNALS_JOB`** is the Hawk job the run belongs to. With it every `source` starts `/runner/<job>/<run>/` and every signal carries `job`; without it sources start `/inspect/<run>/`.
+- **Attempts.** Each attempt at a sample is written whole, and `log_from_signals` takes the last. A sample that ends with no attempt, because its sandbox's setup failed, is written when it ends.
+- **A run that is killed** leaves its streams where they stopped. Started again it is a new producer, and the task's log is rebuilt from both runs' signals.
 - **A write that fails does not change the run.** The first failure is logged, and when the run ends, how many signals it lost. An address there is no exporter for is logged once and nothing is written.
 - **To require it**, set `INSPECT_REQUIRED_HOOKS="metr_signals/signals"`: an eval then fails at startup if the hook is missing.
 - **`just demo`** runs a small scripted eval with the hook on, prints each signal as it is written, and compares a log rebuilt from the signals with Inspect's.
