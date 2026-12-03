@@ -6,6 +6,9 @@ readme = "README.md"
 requires-python = ">=3.13"
 dependencies = ["inspect-ai>=0.3.292", "pydantic>=2.9"]
 
+[project.scripts]
+metr-signals = "metr_signals.inspect.cli:main"
+
 [dependency-groups]
 dev = ["pytest>=8", "ruff>=0.8", "basedpyright>=1.20"]
 

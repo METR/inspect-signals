@@ -39,6 +39,16 @@ A model event does not repeat the conversation: each message is sent once, and t
 
 `metr_signals.inspect.compare` lists where two logs differ: `compare_meaning` as Inspect reads them, `compare_stored` as the JSON inside the files.
 
+## The command
+
+```
+metr-signals check <log.eval> [<log.eval> ...]
+metr-signals show [--follow] <directory>
+```
+
+- `check` puts each sample of a log through signals, their JSON form, and back, and prints one line of JSON per log: counts, and the path of every field that differs. It prints no value from a log. It exits 1 if any sample differs or cannot be converted. A log from before Inspect 0.3.113 (July 2025) has events without ids and fails.
+- `show` prints a line per signal in the order written; with `--follow` it keeps printing as a run writes them.
+
 ## Develop
 
 ```
