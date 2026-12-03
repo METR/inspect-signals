@@ -1,9 +1,11 @@
-"""A scripted task that does what real tasks do. No provider is called."""
+"""Scripted tasks that do what real tasks do. No provider is called."""
 
 from __future__ import annotations
 
+import os
 from typing import Any
 
+import anyio
 from inspect_ai import Epochs, Task
 from inspect_ai.dataset import Sample
 from inspect_ai.event import Timeline, TimelineEvent, TimelineSpan
@@ -11,7 +13,7 @@ from inspect_ai.log import transcript
 from inspect_ai.model import ChatCompletionChoice, ChatMessageAssistant, ModelOutput
 from inspect_ai.scorer import Score, Target, includes, match, mean, scorer
 from inspect_ai.scorer import score as score_now
-from inspect_ai.solver import TaskState, generate, solver, system_message
+from inspect_ai.solver import TaskState, generate, solver, system_message, use_tools
 from inspect_ai.tool import ToolCall, tool
 from inspect_ai.util import StoreModel, sandbox, store_as
 from pydantic import Field
@@ -140,4 +142,44 @@ def kitchen_task(message_limit: int) -> Task:
         epochs=Epochs(2, ["mean", "max"]),
         message_limit=message_limit,
         sandbox="local",
+    )
+
+
+@tool
+def slow_double():
+    async def execute(x: int) -> int:
+        """Double a number.
+
+        Args:
+            x: the number
+        """
+        if x == 20:
+            # Sample q2 only, so its tool call can be watched, or the run killed, while it is in progress.
+            await anyio.sleep(float(os.environ.get("TEST_SLOW_SECONDS", "0")))
+        return 2 * x
+
+    return execute
+
+
+def scripted_small(input: list[Any], tools: list[Any], tool_choice: Any, config: Any) -> ModelOutput:
+    results = [message.text for message in input if message.role == "tool"]
+    if len(results) >= 2:
+        return ModelOutput.from_content("mockllm/model", f"The answer is {results[0]}, and doubled: {results[1]}")
+    question = next(message.text for message in input if message.role == "user")
+    x, y = (int(word) for word in question.split() if word.isdigit())
+    calls = [
+        ToolCall(id="call_add", function="add", arguments={"x": x, "y": y}),
+        ToolCall(id="call_double", function="slow_double", arguments={"x": x}),
+    ]
+    message = ChatMessageAssistant(content="I will add them and double the first.", tool_calls=calls)
+    return ModelOutput(model="mockllm/model", choices=[ChatCompletionChoice(message=message, stop_reason="tool_calls")])
+
+
+def small_task() -> Task:
+    """Two samples, two tool calls each. `add` can fail q2 once; `slow_double` can hold q2 up."""
+    return Task(
+        name="small",
+        dataset=[Sample(id="q1", input="add 2 and 3", target="5"), Sample(id="q2", input="add 20 and 22", target="42")],
+        solver=[system_message(SYSTEM), use_tools(add(), slow_double()), generate()],
+        scorer=includes(),
     )

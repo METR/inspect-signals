@@ -29,6 +29,16 @@ Signals as METR's event spec defines them ([Event spec: every signal is a CloudE
 
 A model event does not repeat the conversation: each message is sent once, and the event's `input_refs` and `call.call_refs` are index ranges into the sample's `message` and `call_message` signals, as in an `.eval` file. It needs the Inspect build in [METR/inspect_ai#60](https://github.com/METR/inspect_ai/pull/60).
 
+## The hook
+
+Installing the package registers an Inspect hook, `metr_signals/signals`. It is off until `METR_SIGNALS_TO` names a directory. Then a run writes the signals above as it goes, through that directory's exporter.
+
+- **When.** A signal is written when Inspect records an event, in progress or not, and again when the event completes. A tool call's first signal is in the file before the tool has run.
+- **`METR_SIGNALS_JOB`** is the Hawk job the run belongs to. With it every `source` starts `/runner/<job>/<run>/` and every signal carries `job`; without it sources start `/inspect/<run>/`.
+- **A write that fails does not change the run.** The first failure is logged, and when the run ends, how many signals it lost. An address there is no exporter for is logged once and nothing is written.
+- **To require it**, set `INSPECT_REQUIRED_HOOKS="metr_signals/signals"`: an eval then fails at startup if the hook is missing.
+- **`just demo`** runs a small scripted eval with the hook on, prints each signal as it is written, and compares a log rebuilt from the signals with Inspect's.
+
 ## Signals back to a log
 
 `log_from_signals(signals)` rebuilds the log of the task the signals are about, and `logs_from_signals` one log for each task that has ended. A log turned into signals and back holds the same JSON as Inspect's own read and rewrite of it.
