@@ -13,7 +13,7 @@ Signals as METR's event spec defines them ([Event spec: every signal is a CloudE
 
 - `Exporter` is OpenTelemetry's interface of that name. `export(signals)` blocks until the destination has answered, and returns a `Failure` for each signal the destination does not have: `retriable` when sending it again could work, a refusal otherwise.
 - `open_exporter(address)` is the exporter for an address. The only kind so far is a local directory, as a path or a `file://` URL: `DirectoryExporter` appends to a JSON Lines file there, a line per signal and a file per exporter.
-- `read_signals(address)` is a directory's signals in the order they were written.
+- `read_signals(address)` is a directory's signals: files in the order their exporters started, a file's lines in order.
 
 ## Inspect's signals
 
