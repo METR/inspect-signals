@@ -13,7 +13,7 @@ Signals as METR's event spec defines them ([Event spec: every signal is a CloudE
 
 - `Exporter` is OpenTelemetry's interface of that name. `export(signals)` blocks until the destination has answered, and returns a `Failure` for each signal the destination does not have: `retriable` when sending it again could work, a refusal otherwise.
 - `open_exporter(address)` is the exporter for an address. The only kind so far is a local directory, as a path or a `file://` URL: `DirectoryExporter` appends to a JSON Lines file there, a line per signal and a file per exporter.
-- `read_signals(address)` is a directory's signals in the order they were written.
+- `read_signals(address)` is a directory's signals: files in the order their exporters started, a file's lines in order.
 
 ## Inspect's signals
 
@@ -47,9 +47,9 @@ Installing the package registers an Inspect hook, `metr_signals/signals`. It is 
 
 - An event is written when it is recorded and again when it completes. The rebuilt log keeps the place of the first signal and the `data` of the last.
 - A sample's events are those of its last attempt. A task's samples are, for each sample id and epoch, the last that ended across the task's attempts.
-- A stream with a hole in `sequence` is refused. A stream that lost only its last signals has no hole, so a sample with no `sample_end` is refused too when its task ended with success. No other lost tail is caught.
+- A stream with a hole in `sequence` is refused, and so is a sample whose signals come from more than one stream. A stream that lost only its last signals has no hole: that cannot be seen from the signals, and a sample whose `sample_end` was lost is left out of the log.
 
-`metr_signals.inspect.compare` lists where two logs differ: `compare_meaning` as Inspect reads them, `compare_stored` as the JSON inside the files.
+`metr_signals.inspect.compare.compare_meaning` lists where two logs differ as Inspect reads them.
 
 ## The command
 
@@ -60,6 +60,16 @@ metr-signals show [--follow] <directory>
 
 - `check` puts each sample of a log through signals, their JSON form, and back, and prints one line of JSON per log: counts, and the path of every field that differs. It prints no value from a log. It exits 1 if any sample differs or cannot be converted. A log from before Inspect 0.3.113 (July 2025) has events without ids and fails.
 - `show` prints a line per signal in the order written; with `--follow` it keeps printing as a run writes them.
+
+## Limits
+
+- A stream's lost tail cannot be seen from its signals.
+- Inspect calls no end hook for a sample that finishes while its task is being torn down after another sample's error. That sample is in Inspect's log and not in the signals.
+- Under bounded transcripts, a retried sample's `error_retries` can come back with `attachment://` references where Inspect's log has the text.
+- An event recorded from another thread while the subscriber is running is not delivered: Inspect's guard against re-entry is per transcript.
+- With `log_images` off, a text result that is a data URI differs from Inspect's log.
+- Only `.eval` logs are converted.
+- A literal `{"$numberDouble": "NaN"}` in data reads back as a number.
 
 ## Develop
 

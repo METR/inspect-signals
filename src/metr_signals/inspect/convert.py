@@ -26,12 +26,19 @@ _events = pydantic.TypeAdapter(list[Event])
 _messages = pydantic.TypeAdapter(list[ChatMessage])
 
 
+def log_header(path: str | Path) -> EvalLog:
+    """An `.eval` log's header. Raises for any other format: a `.json` log's header read has no `reductions`."""
+    if not str(path).endswith(".eval"):
+        raise ValueError(f"{path} is not an .eval log, the only format that is converted")
+    return read_eval_log(str(path), header_only=True)
+
+
 def signals_from_log(path: str | Path, job: str | None = None) -> Iterator[Signal]:
-    """Every signal a finished log holds: task start, each sample's events and end, task end.
+    """Every signal a finished `.eval` log holds: task start, each sample's events and end, task end.
 
     `job` is the Hawk job the log belongs to, if it has one; Inspect does not know.
     """
-    header = read_eval_log(str(path), header_only=True)
+    header = log_header(path)
     spec = header.eval
     signals = InspectSignals(log_producer(spec.eval_id, job), spec.run_id, spec.eval_set_id)
     yield signals.task_start(spec, header.plan)
@@ -62,8 +69,8 @@ def _named(signals: Iterable[Signal], name: str) -> list[dict[str, Any]]:
 def _refuse_holes(signals: Iterable[Signal]) -> None:
     """Raise unless each `source` among these signals counts 1, 2, 3 up to its last with none missing.
 
-    A hole is a lost signal. This cannot see a lost tail, the signals after the last of a stream
-    that arrived; `_refuse_a_lost_end` catches that for a sample whose task went on to succeed.
+    A hole is a lost signal. A lost tail, the signals after the last of a stream that arrived,
+    cannot be seen from the signals: a sample whose `sample_end` was lost is left out of the log.
     """
     numbers: dict[str, set[int]] = {}
     for signal in signals:
@@ -77,9 +84,6 @@ def _refuse_holes(signals: Iterable[Signal]) -> None:
 def _in_index_order(signals: list[Signal], name: str) -> list[Any]:
     """A sample's messages of one kind (`message` or `call_message`), each at its index."""
     messages = {data["index"]: data["message"] for data in _named(signals, name)}
-    missing = [index for index in range(len(messages)) if index not in messages]
-    if missing:
-        raise ValueError(f"{name} signals {missing[:5]} never arrived for {signals[0].subject}")
     return [messages[index] for index in range(len(messages))]
 
 
@@ -90,8 +94,11 @@ def final_events(signals: list[Signal]) -> list[Event]:
     is written when it is recorded and again when it completes, so each keeps the place of its
     first signal and the `data` of its last. Then the conversation goes back into the model events.
 
-    Raises if the sample's stream has a hole.
+    Raises if the signals are not one stream, or the stream has a hole.
     """
+    sources = {signal.source for signal in signals}
+    if len(sources) > 1:
+        raise ValueError(f"{signals[0].subject} has signals from {len(sources)} streams: {sorted(sources)}")
     _refuse_holes(signals)
     signals = sorted(signals, key=lambda signal: signal.sequence)
     retried = [i for i, s in enumerate(signals) if name_of(s) == "sample_attempt_end" and _data(s)["will_retry"]]
@@ -118,7 +125,7 @@ def logs_from_signals(signals: Iterable[Signal]) -> list[EvalLog]:
     epoch, the last sample that ended. Attempts are ordered by the order the signals are given in
     (the order written): each has its own sources, so `sequence` cannot order them.
 
-    Raises if a stream a log is rebuilt from has a hole, or has lost its end.
+    Raises if a stream any of the logs is rebuilt from has a hole: one refusal stops all of them.
     """
     by_subject: dict[str, list[Signal]] = {}
     for signal in signals:
@@ -126,9 +133,7 @@ def logs_from_signals(signals: Iterable[Signal]) -> list[EvalLog]:
             by_subject.setdefault(signal.subject, []).append(signal)
     tasks = [group for subject, group in by_subject.items() if subject.startswith("task/")]
     samples = [group for subject, group in by_subject.items() if subject.startswith("sample/")]
-    attempts = [start["eval_id"] for task in tasks for start in _named(task, "task_start")]
-    only_attempt = attempts[0] if len(attempts) == 1 else None
-    return [_task_log(task, samples, only_attempt) for task in tasks if _named(task, "task_end")]
+    return [_task_log(task, samples) for task in tasks if _named(task, "task_end")]
 
 
 def log_from_signals(signals: Iterable[Signal]) -> EvalLog:
@@ -139,36 +144,20 @@ def log_from_signals(signals: Iterable[Signal]) -> EvalLog:
     return logs[0]
 
 
-def _refuse_a_lost_end(sample: list[Signal], succeeded: set[str], only_attempt: str | None) -> None:
-    """Raise for a sample stream with no `sample_end` whose attempt at the task ended with success.
-
-    Inspect ends every sample of a task that succeeds, so there the stream's tail never arrived.
-    A killed or failed attempt leaves such streams honestly. The attempt is the one the sample's
-    `sample_attempt_start` names, or the only one there is.
-    """
-    starts = _named(sample, "sample_attempt_start")
-    if (starts[-1]["eval_id"] if starts else only_attempt) in succeeded:
-        raise ValueError(f"{sample[0].subject} has no sample_end, though its task ended with success")
-
-
-def _task_log(task: list[Signal], samples: list[list[Signal]], only_attempt: str | None) -> EvalLog:
+def _task_log(task: list[Signal], samples: list[list[Signal]]) -> EvalLog:
     _refuse_holes(task)  # each sample's own stream is checked by `final_events`
-    ends = _named(task, "task_end")
-    succeeded = {end["eval_id"] for end in ends if end["log"]["status"] == "success"}
     # Each attempt at the task has its own eval id; the task's start signals give their order.
     attempt_of = {start["eval_id"]: n for n, start in enumerate(_named(task, "task_start"))}
 
     latest: dict[tuple[str | int, int], tuple[int, dict[str, Any], list[Signal]]] = {}
     for sample in samples:
         sample_ends = _named(sample, "sample_end")
-        if not sample_ends:
-            _refuse_a_lost_end(sample, succeeded, only_attempt)
-        elif (attempt := attempt_of.get(sample_ends[0]["eval_id"])) is not None:
+        if sample_ends and (attempt := attempt_of.get(sample_ends[0]["eval_id"])) is not None:
             key = (sample_ends[0]["sample"]["id"], sample_ends[0]["sample"]["epoch"])
             if key not in latest or attempt > latest[key][0]:
                 latest[key] = (attempt, sample_ends[0], sample)
 
-    log = EvalLog.model_validate(ends[-1]["log"])
+    log = EvalLog.model_validate(_named(task, "task_end")[-1]["log"])
     # The events go in before validation: a sample's timelines name events by uuid, and Inspect
     # resolves those names against the sample's events while it validates.
     log.samples = [

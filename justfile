@@ -9,7 +9,7 @@ typecheck:
     uv run basedpyright
 
 # A small scripted eval (no provider is called) with the hook on. Prints each signal as it is
-# written (the second sample's slow_double call sits "in progress" for three seconds), then says
+# written (the second sample's tool call sits "in progress" for three seconds), then says
 # whether a log rebuilt from the signals alone is the log Inspect wrote.
 demo:
     #!/usr/bin/env bash
