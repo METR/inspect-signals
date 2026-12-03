@@ -16,14 +16,14 @@ def numbered(producer: Producer, count: int) -> list[Signal]:
 def test_signals_read_back_in_order_and_a_line_cut_short_is_passed_over(tmp_path: Path) -> None:
     producer = Producer("/test/run")
     first, second = numbered(producer, 3), numbered(producer, 2)
-    # Two exporters, as when a run is killed and started again: the second writes a later file.
+    # A run that is killed and started again has two exporters. The second writes a later file.
     for batch in (first, second):
         exporter = open_exporter(f"file://{tmp_path}")
         assert exporter.export(batch) == []
         exporter.shutdown()
     assert read_signals(tmp_path) == first + second
 
-    # A killed exporter leaves a last line without its newline, or cut in the middle of a character.
+    # A killed exporter leaves a last line without its newline, or truncated inside a character.
     last_file = max(tmp_path.glob("*.jsonl"))
     whole = last_file.read_bytes()
     last_file.write_bytes(whole[:-1])
@@ -39,7 +39,7 @@ def test_export_returns_a_failure_for_each_signal_the_destination_does_not_have(
     assert [(failure.signal, failure.retriable) for failure in refused] == [(not_json, False)]
     assert read_signals(tmp_path / "signals") == [good]
 
-    # A directory that cannot be made: nothing raises, and the signal could be sent again.
+    # A directory that cannot be created gives a retriable failure.
     (tmp_path / "file").write_text("")
     unwritten = DirectoryExporter(tmp_path / "file" / "signals").export([good])
     assert [(failure.signal, failure.retriable) for failure in unwritten] == [(good, True)]

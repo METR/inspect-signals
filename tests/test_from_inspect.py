@@ -1,14 +1,13 @@
-"""A finished log as signals. The eval is scripted: no provider is called and nothing is mocked."""
-
 from pathlib import Path
 
 from inspect_ai import Task
 from inspect_ai import eval as inspect_eval
 from inspect_ai.dataset import Sample
+from inspect_ai.event import ModelEvent
 from inspect_ai.solver import generate, system_message, user_message
 
 from metr_signals.inspect import signals_from_log
-from metr_signals.inspect.produce import name_of
+from metr_signals.inspect.produce import Message, name_of
 
 
 def test_a_log_as_signals_sends_each_message_once(tmp_path: Path) -> None:
@@ -18,21 +17,16 @@ def test_a_log_as_signals_sends_each_message_once(tmp_path: Path) -> None:
 
     signals = list(signals_from_log(log.location, job="job-1"))
 
-    # Two streams, the task's and the sample's, each numbered from 1 with nothing missing.
-    streams: dict[str, list[int]] = {}
+    # The task and the sample each have a stream, numbered from 1.
+    sequences_by_stream: dict[str, list[int]] = {}
     for signal in signals:
-        streams.setdefault(signal.source.split("/")[-2], []).append(int(signal.sequence))
-    assert sorted(streams) == ["sample", "task"]
-    assert all(numbers == list(range(1, len(numbers) + 1)) for numbers in streams.values())
+        sequences_by_stream.setdefault(signal.source.split("/")[-2], []).append(int(signal.sequence))
+    assert sorted(sequences_by_stream) == ["sample", "task"]
+    assert all(numbers == list(range(1, len(numbers) + 1)) for numbers in sequences_by_stream.values())
     assert {signal.job for signal in signals} == {"job-1"}
-    # Two model calls over a conversation of four messages: each message is one signal with its
-    # index, and a model signal carries index ranges, not the messages.
-    messages = [signal.data or {} for signal in signals if name_of(signal) == "message"]
-    assert [(m["index"], m["message"]["role"]) for m in messages] == [
-        (0, "system"),
-        (1, "user"),
-        (2, "assistant"),
-        (3, "user"),
-    ]
-    models = [signal.data or {} for signal in signals if name_of(signal) == "model"]
-    assert [(m["input"], m["input_refs"]) for m in models] == [([], [[0, 2]]), ([], [[0, 4]])]
+    # Two model calls share a conversation of four messages. Each message is one signal, and each
+    # model signal refers to its messages by index range.
+    messages = [Message.model_validate(signal.data) for signal in signals if name_of(signal) == Message.name]
+    assert [(m.index, m.message.role) for m in messages] == [(0, "system"), (1, "user"), (2, "assistant"), (3, "user")]
+    models = [ModelEvent.model_validate(signal.data) for signal in signals if name_of(signal) == "model"]
+    assert [(m.input, m.input_refs) for m in models] == [([], [(0, 2)]), ([], [(0, 4)])]

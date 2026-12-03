@@ -1,5 +1,3 @@
-"""A log to signals and back. The eval is scripted: no provider is called and nothing is mocked."""
-
 from pathlib import Path
 
 import pytest
@@ -21,7 +19,7 @@ def test_a_log_turned_into_signals_and_back_is_the_same_log(kitchen_log: Path, t
     write_eval_log(log_from_signals(read_signals(tmp_path / "signals")), str(rebuilt))
     assert compare_meaning(kitchen_log, rebuilt) == {}
 
-    # A signal lost from the middle of a stream leaves a hole, and no log is rebuilt from it.
+    # A signal missing from the middle of a stream is a hole. The log is not rebuilt.
     lost = next(signal for signal in signals if name_of(signal) == "tool")
     with pytest.raises(ValueError, match="never arrived"):
         log_from_signals([signal for signal in signals if signal is not lost])
