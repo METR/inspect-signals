@@ -118,6 +118,9 @@ class BatchProcessor:
         self._next = 0
         self._not_taken = 0  # emitted after shutdown began
         self._warned_at = 0.0
+        self._refused = 0  # since refusals were last reported
+        self._last_refused = ""
+        self._refusals_said_at = 0.0
         self._to_say: list[tuple[int, str]] = []  # logged by the worker once it has let go of the lock
         self._changed = threading.Condition()
         self._thread = threading.Thread(target=self._work, name="metr-signals", daemon=True)
@@ -167,8 +170,14 @@ class BatchProcessor:
             self._changed.notify_all()
         while True:
             with self._changed:
-                if isinstance(self._state, Closed):
-                    return self._state.lost == 0
+                # A second past the deadline the worker has not closed: it is inside an export
+                # that does not return. Close without it, so that shutdown ends when it said.
+                if deadline is not None and time.monotonic() >= deadline + 1 and not isinstance(self._state, Closed):
+                    self._close(lost=len(self._queue))
+                closed = self._state if isinstance(self._state, Closed) else None
+            if closed is not None:
+                self._say()
+                return closed.lost == 0
             await anyio.sleep(0.005)
 
     def _work(self) -> None:
@@ -247,15 +256,23 @@ class BatchProcessor:
                     pass
             if refused:
                 last = refused[-1]
-                where = f"{last.signal.type} {last.signal.sequence} of {last.signal.source}"
-                self._to_say.append(
-                    (logging.ERROR, f"{len(refused)} signal(s) refused and dropped, the last {where}: {last.reason}")
-                )
+                self._refused += len(refused)
+                self._last_refused = f"{last.signal.type} {last.signal.sequence} of {last.signal.source}: {last.reason}"
+            if self._refused and now - self._refusals_said_at >= self.log_every:
+                # One line for every `log_every` seconds of refusals, however many signals that is.
+                self._say_refusals(now)
             self._changed.notify_all()
+
+    def _say_refusals(self, now: float) -> None:
+        message = f"{self._refused} signal(s) refused and dropped, the last {self._last_refused}"
+        self._to_say.append((logging.ERROR, message))
+        self._refused, self._refusals_said_at = 0, now
 
     def _close(self, lost: int) -> None:
         lost += self._not_taken
         self._state = Closed(lost)
+        if self._refused:
+            self._say_refusals(time.monotonic())
         if lost:
             self._to_say.append((logging.ERROR, f"{lost} signal(s) were never written and are lost"))
 

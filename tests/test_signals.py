@@ -333,8 +333,9 @@ def test_a_held_run_can_be_stopped(tmp_path: Path, destination: str) -> None:
     assert not (notes / "model-called").exists()
 
 
+@pytest.mark.parametrize("limit", ["working_limit", "time_limit"])
 def test_signals_that_cannot_be_written_from_the_middle_of_a_sample(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit: str
 ) -> None:
     live = tmp_path / "signals"
     monkeypatch.setenv("METR_SIGNALS_TO", str(live))
@@ -381,15 +382,14 @@ def test_signals_that_cannot_be_written_from_the_middle_of_a_sample(
     # The destination goes down in the middle of a sample, inside a tool call.
     tasks.WHEN_ADD_IS_CALLED.append(lambda: destinations[0].go_down())
 
-    # Each sample may take three seconds, of clock time and of working time. The outage is four.
+    # Each sample has a limit of three seconds, of working time or of clock time. The outage is four.
     logs = inspect_eval(
         tasks.small_task(),
         model=get_model("mockllm/model", custom_outputs=tasks.scripted_small),
         log_dir=str(tmp_path / "logs"),
         log_format="eval",
         display="none",
-        time_limit=LIMIT,
-        working_limit=LIMIT,
+        **{limit: LIMIT},
     )
     assert logs[0].status == "success"
     (destination,) = destinations
@@ -399,14 +399,21 @@ def test_signals_that_cannot_be_written_from_the_middle_of_a_sample(
     for called in tasks.MODEL_CALLS:
         unwritten = [id for id, at in emitted_at.items() if at < called - 0.1 and written_at[id] > called]
         assert not unwritten, f"{len(unwritten)} signal(s) were unwritten when a model was called"
-    # Signals did go unwritten for the length of the outage, and models were called after it.
-    assert max(written_at[id] - emitted_at[id] for id in emitted_at) > OUTAGE - 1
-    assert [at for at in tasks.MODEL_CALLS if at >= destination.up_at]
+    # Signals did go unwritten for most of the outage.
+    assert max(written_at[id] - emitted_at[id] for id in emitted_at) > LIMIT - 1
 
-    # The time a sample was held is charged to neither of its limits, so both finished.
     samples = read_eval_log(logs[0].location).samples or []
-    assert [(sample.limit, sample.error) for sample in samples] == [(None, None), (None, None)]
-    assert all((sample.total_time or 0) > OUTAGE - 1 and (sample.working_time or 0) < LIMIT for sample in samples)
+    after_the_outage = [at for at in tasks.MODEL_CALLS if at >= destination.up_at]
+    if limit == "working_limit":
+        # Time spent held is waiting, not working: both samples went on after the outage and finished.
+        assert after_the_outage
+        assert [(sample.limit, sample.error) for sample in samples] == [(None, None), (None, None)]
+        assert all((s.total_time or 0) > OUTAGE - 1 and (s.working_time or 0) < LIMIT for s in samples)
+    else:
+        # Clock time runs on while a sample is held: both ended with their time limit, still
+        # held, without another model call.
+        assert not after_the_outage
+        assert [sample.limit.type if sample.limit else None for sample in samples] == ["time", "time"]
 
     # Nothing is missing, and each sample's own record says it was held.
     no_gaps(live)

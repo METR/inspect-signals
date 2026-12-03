@@ -12,9 +12,10 @@ changes. It is an ordinary function that cannot await, so it hands each signal t
 
 Inspect awaits the hook before every model call, and there the hook waits until every signal
 emitted so far is written. So while signals cannot be written, each sample stops at its next
-model call. The wait has no timeout, and the time spent in it is not charged to the sample's
-limits. Inspect records a model call's own events after this wait, so those are checked at the
-sample's next one.
+model call. The wait itself has no timeout. The time spent in it is not working time, so it is
+not charged to the sample's working limit; it is clock time, so the sample's time limit still
+runs, and a sample whose time limit passes while it waits ends there. Inspect records a model
+call's own events after this wait, so those are checked at the sample's next one.
 
 At the end of a run the hook shuts the processor down: it gets `shutdown_seconds` to write what
 is left, and then the run ends whatever happened.
@@ -41,7 +42,7 @@ from inspect_ai.hooks import (
     TaskStart,
 )
 from inspect_ai.log import Transcript, read_eval_log_async, transcript
-from inspect_ai.util import suspend_time_limit, suspend_working_limit
+from inspect_ai.util import suspend_working_limit
 
 from metr_signals.inspect.produce import InspectSignals, SampleEvents, local_publisher, runner_publisher
 from metr_signals.processors import Processor, open_processor
@@ -108,9 +109,10 @@ class SignalHooks(Hooks):
     async def _hold_until_written(self) -> None:
         """Wait, for as long as it takes, until every signal emitted so far is written.
 
-        The time spent here is charged to neither the sample's working limit nor its time limit.
+        The time spent here is waiting, not working, as Inspect counts the time a sample waits
+        on a person or an approver. The sample's time limit is clock time and is left to run.
         """
-        with suspend_working_limit(), suspend_time_limit():
+        with suspend_working_limit():
             held = 0.0
             while not await self._all_written(self.hold_log_seconds):
                 held += self.hold_log_seconds
