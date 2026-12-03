@@ -10,19 +10,22 @@ import argparse
 import json
 import sys
 import time
+from pathlib import Path
 
 from metr_signals.exporters import read_signals
-from metr_signals.inspect.check import check_log, passed
+from metr_signals.inspect.check import CONVERSION_ERRORS, check_log, passed, reason
 from metr_signals.inspect.produce import name_of
 from metr_signals.signal import Signal
 
 
 def _line(signal: Signal) -> str:
     data = signal.data or {}
-    about = data.get("function") or data.get("model") or data.get("name") or ""
+    # One printable line whatever the text holds: a name can carry a newline or half a surrogate pair.
+    about = " ".join(str(data.get("function") or data.get("model") or data.get("name") or "").split())
     note = "in progress" if data.get("pending") else ""
-    kind, stream = signal.source.rsplit("/", 2)[-2:]
-    return f"{kind}/{stream[:8]:<9} {signal.sequence[-4:]}  {name_of(signal):<22} {str(about)[:28]:<28} {note}".rstrip()
+    kind, _, stream = signal.source.rpartition("/")
+    line = f"{kind.rpartition('/')[2]}/{stream[:8]:<9} {signal.sequence[-4:]}  {name_of(signal):<22} {about[:28]:<28} {note}"
+    return line.rstrip().encode(errors="backslashreplace").decode()
 
 
 def _show(directory: str, follow: bool) -> None:
@@ -30,7 +33,13 @@ def _show(directory: str, follow: bool) -> None:
     # comes before lines already printed.
     shown: set[str] = set()
     while True:
-        for signal in read_signals(directory):
+        try:
+            signals = read_signals(directory)
+        except FileNotFoundError as error:
+            if not follow:
+                sys.exit(str(error))
+            signals = []  # the run has not made the directory yet
+        for signal in signals:
             if signal.id not in shown:
                 shown.add(signal.id)
                 print(_line(signal), flush=True)
@@ -56,7 +65,13 @@ def main() -> None:
     if args.command == "check":
         clean = True
         for path in args.logs:
-            report = check_log(path)
+            try:
+                report = check_log(path)
+            except (*CONVERSION_ERRORS, OSError) as error:
+                # A log that cannot be read at all: say so, and go on to the next.
+                print(json.dumps({"file": Path(path).name, "error": reason(error)}), flush=True)
+                clean = False
+                continue
             print(json.dumps(report), flush=True)
             clean = clean and passed(report)
         sys.exit(0 if clean else 1)
