@@ -10,7 +10,7 @@ from inspect_ai import hooks
 from inspect_ai.log import read_eval_log_sample, read_eval_log_sample_summaries
 
 from metr_signals.inspect.compare import differing_paths
-from metr_signals.inspect.convert import log_header, parsed, sample_from_signals, sample_signals
+from metr_signals.inspect.convert import log_header, parse_data, sample_from_signals, sample_signals
 from metr_signals.inspect.produce import InspectSignals, jsonable, log_producer
 from metr_signals.signal import Signal
 
@@ -40,7 +40,7 @@ def reason(error: BaseException) -> str:
     return f"{type(error).__name__}: {str(error).partition('\n')[0][:120]}"
 
 
-def _through_json(signal: Signal) -> Signal:
+def _reparse(signal: Signal) -> Signal:
     return Signal.from_json(signal.to_json())
 
 
@@ -56,14 +56,14 @@ def check_log(path: str | Path) -> LogCheck:
 
     task_end_data = hooks.TaskEnd(eval_set_id=spec.eval_set_id, run_id=spec.run_id, eval_id=spec.eval_id, log=header)
     task_end = signals.task_end(task_end_data)
-    [rebuilt] = parsed([_through_json(task_end)], "task_end", hooks.TaskEnd)
+    [rebuilt] = parse_data([_reparse(task_end)], "task_end", hooks.TaskEnd)
     check.header_differing_paths = differing_paths(jsonable(header), jsonable(rebuilt.log))
 
     for summary in read_eval_log_sample_summaries(str(path)):
         check.samples += 1
         try:
             sample = read_eval_log_sample(str(path), summary.id, summary.epoch, resolve_attachments=True)
-            stream = [_through_json(signal) for signal in sample_signals(signals, spec, sample)]
+            stream = [_reparse(signal) for signal in sample_signals(signals, spec, sample)]
             paths = differing_paths(jsonable(sample), jsonable(sample_from_signals(stream)))
         except ValueError as error:  # includes pydantic's `ValidationError`
             check.failed_samples += 1

@@ -24,11 +24,11 @@ def differing_paths(original: JsonValue, rebuilt: JsonValue) -> Counter[str]:
     return Counter(_LIST_INDEX.sub("/[]", operation["path"]) for operation in jsonpatch.make_patch(original, rebuilt))
 
 
-def _as_read(path: Path) -> dict[str, JsonValue]:
+def _read_log_json(path: Path) -> dict[str, JsonValue]:
     log = read_eval_log(str(path), resolve_attachments=True)
     return {**jsonable(log), "samples": {f"{s.id} epoch {s.epoch}": jsonable(s) for s in log.samples or []}}
 
 
 def compare_logs(original: Path, rebuilt: Path) -> Counter[str]:
     """Return the paths where two logs differ as Inspect reads them. Samples are matched by id and epoch, events by position."""
-    return differing_paths(_as_read(original), _as_read(rebuilt))
+    return differing_paths(_read_log_json(original), _read_log_json(rebuilt))
