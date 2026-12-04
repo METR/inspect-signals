@@ -1,5 +1,4 @@
 import datetime
-import math
 from pathlib import Path
 
 import pytest
@@ -23,25 +22,20 @@ def test_signals_read_back_in_order_and_a_truncated_line_is_skipped(tmp_path: Pa
         exporter.shutdown()
     assert read_signals(tmp_path) == first + second
 
-    # A killed exporter leaves a last line without its newline, or truncated.
+    # A killed exporter leaves its last line truncated. A file whose lines end with the newline still reads.
     last_file = max(tmp_path.glob("*.jsonl"))
     whole = last_file.read_bytes()
-    last_file.write_bytes(whole[:-1])
-    assert read_signals(tmp_path) == first + second
     last_file.write_bytes(whole[:-5])
     assert read_signals(tmp_path) == first + second[:1]
+    last_file.write_bytes(whole.lstrip() + b"\n")
+    assert read_signals(tmp_path) == first + second
 
 
 def test_export_returns_a_failure_for_each_signal_not_written(tmp_path: Path) -> None:
-    good, other = make_signals(Producer("/test/run"), 2)
-    not_json = other.model_copy(update={"data": {"score": math.nan}})
-    refused = DirectoryExporter(tmp_path / "signals").export([not_json, good])
-    assert [(failure.signal, failure.retriable) for failure in refused] == [(not_json, False)]
-    assert read_signals(tmp_path / "signals") == [good]
-
+    signals = make_signals(Producer("/test/run"), 2)
     # A directory that cannot be created gives a retriable failure.
     (tmp_path / "file").write_text("")
-    unwritten = DirectoryExporter(tmp_path / "file" / "signals").export([good])
-    assert [(failure.signal, failure.retriable) for failure in unwritten] == [(good, True)]
+    unwritten = DirectoryExporter(tmp_path / "file" / "signals").export(signals)
+    assert [(failure.signal, failure.retriable) for failure in unwritten] == [(signal, True) for signal in signals]
     with pytest.raises(NotImplementedError):
         open_exporter("s3://bucket/prefix")

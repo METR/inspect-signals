@@ -45,43 +45,36 @@ class DirectoryExporter:
 
     def __init__(self, directory: str | Path) -> None:
         self.directory: Path = Path(directory)
-        self._file: io.TextIOWrapper | None = None
+        self._file: io.FileIO | None = None
 
     def export(self, signals: Sequence[Signal]) -> list[Failure]:
-        failures: list[Failure] = []
-        lines: list[str] = []
-        encoded: list[Signal] = []
-        for signal in signals:
-            try:
-                lines.append(signal.to_json() + "\n")
-                encoded.append(signal)
-            except ValueError as error:
-                failures.append(Failure(signal, False, f"not JSON: {error}"))
+        # The newline comes before each signal, so a line that a failed write cut short ends before the next signal.
+        unwritten = memoryview("".join("\n" + signal.to_json() for signal in signals).encode())
         try:
             file = self._file or self._open()
-            file.write("".join(lines))
-            file.flush()
+            while unwritten:
+                unwritten = unwritten[file.write(unwritten) :]
         except OSError as error:
-            failures += [Failure(signal, True, str(error)) for signal in encoded]
-        return failures
+            return [Failure(signal, True, str(error)) for signal in signals]
+        return []
 
-    def _open(self) -> io.TextIOWrapper:
+    def _open(self) -> io.FileIO:
         self.directory.mkdir(parents=True, exist_ok=True)
         started = datetime.datetime.now(datetime.UTC).strftime("%Y%m%dT%H%M%S.%fZ")
-        self._file = (self.directory / f"{started}-{uuid.uuid4().hex[:8]}.jsonl").open("a", encoding="utf-8")
+        # Unbuffered: a buffered file keeps the bytes of a failed write and writes them later.
+        self._file = (self.directory / f"{started}-{uuid.uuid4().hex[:8]}.jsonl").open("ab", buffering=0)
         return self._file
 
     def shutdown(self) -> None:
         if self._file is not None:
             self._file.close()
-            self._file = None
 
 
 def _local_directory(address: str | Path) -> Path:
     scheme = urllib.parse.urlsplit(str(address)).scheme
     if scheme == "file":
         return Path.from_uri(str(address))
-    if scheme or not str(address):
+    if scheme:
         raise NotImplementedError(f"{str(address)!r} is not a local directory, the only kind of address so far")
     return Path(address)
 
@@ -99,16 +92,12 @@ def read_signals(address: str | Path) -> list[Signal]:
     """Return the signals in a local directory, ordered by file name, then by line.
 
     Skip a line that is not JSON, with a warning: a killed exporter leaves its last line truncated.
-    Raise `FileNotFoundError` if the directory does not exist.
     """
-    directory = _local_directory(address)
-    if not directory.is_dir():
-        raise FileNotFoundError(f"{directory} is not a directory")
     signals: list[Signal] = []
-    for path in sorted(directory.glob("*.jsonl")):
+    for path in sorted(_local_directory(address).glob("*.jsonl")):
         skipped_count = 0
         with path.open("rb") as file:
-            for line in file:
+            for line in filter(bytes.strip, file):
                 try:
                     signals.append(Signal.from_json(line))
                 except (json.JSONDecodeError, UnicodeDecodeError):

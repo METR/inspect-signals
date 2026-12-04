@@ -4,17 +4,14 @@ from __future__ import annotations
 
 import dataclasses
 import datetime
-from typing import ClassVar, overload
+from typing import overload
 
 import inspect_ai
 import pydantic
+from inspect_ai import hooks
 from inspect_ai.event import Event, ModelEvent
 from inspect_ai.log import (
     CallPoolIndex,
-    EvalLog,
-    EvalPlan,
-    EvalSample,
-    EvalSpec,
     MessagePoolIndex,
     condense_model_event_with_indices,
     resolve_sample_attachments,
@@ -30,6 +27,26 @@ TYPE_VERSION = ".v1"
 DATASCHEMA = f"urn:metr:inspect:{inspect_ai.__version__}"
 
 
+@dataclasses.dataclass(frozen=True)
+class Message:
+    """The `data` of a `message` signal: one message of a sample's conversation."""
+
+    index: int
+    message: ChatMessage
+
+
+@dataclasses.dataclass(frozen=True)
+class CallMessage:
+    """The `data` of a `call_message` signal: one message of a raw provider request."""
+
+    index: int
+    message: JsonValue
+
+
+# The `data` of a signal that is not an Inspect event. For the first three it is what Inspect passes the hook of that name.
+type SignalData = hooks.TaskStart | hooks.TaskEnd | hooks.SampleEnd | Message | CallMessage
+
+
 @overload
 def jsonable(value: pydantic.BaseModel) -> dict[str, JsonValue]: ...
 @overload
@@ -39,50 +56,10 @@ def jsonable(value: object) -> JsonValue:
     return to_jsonable_python(value, exclude_none=True, fallback=lambda _: None)
 
 
-class SignalData(pydantic.BaseModel, frozen=True):
-    """The `data` of a signal type that is not an Inspect event. `name` is the `<name>` in the signal's `type`."""
-
-    name: ClassVar[str]
-
-    def to_json_values(self) -> dict[str, JsonValue]:
-        """Return every field as JSON values. Inside a field, None is left out, as Inspect does in a log."""
-        # Convert each field by itself: as part of this model, pydantic writes an infinity in Inspect's metadata as null.
-        return {field: jsonable(getattr(self, field)) for field in type(self).model_fields}
-
-
-class _RunData(SignalData, frozen=True):
-    eval_set_id: str | None = None
-    run_id: str
-    eval_id: str
-
-
-class TaskStart(_RunData, frozen=True):
-    name: ClassVar[str] = "task_start"
-    spec: EvalSpec
-    plan: EvalPlan
-
-
-class TaskEnd(_RunData, frozen=True):
-    name: ClassVar[str] = "task_end"
-    log: EvalLog
-
-
-class SampleEnd(_RunData, frozen=True):
-    name: ClassVar[str] = "sample_end"
-    sample_id: str
-    sample: EvalSample
-
-
-class Message(SignalData, frozen=True):
-    name: ClassVar[str] = "message"
-    index: int
-    message: ChatMessage
-
-
-class CallMessage(SignalData, frozen=True):
-    name: ClassVar[str] = "call_message"
-    index: int
-    message: JsonValue
+def data_values(data: SignalData) -> dict[str, JsonValue]:
+    """Return every field of a signal's data as JSON values."""
+    # Convert each field by itself: as one value, pydantic writes an infinity in Inspect's metadata as null.
+    return {field.name: jsonable(getattr(data, field.name)) for field in dataclasses.fields(data)}
 
 
 def name_of(signal: Signal) -> str:
@@ -106,11 +83,9 @@ def task_subject(task_id: str) -> str:
 
 @dataclasses.dataclass(frozen=True)
 class InspectSignals:
-    """Create Inspect's signals for one run, with one stream for each task and each sample."""
+    """Create Inspect's signals for one producer, with one stream for each task and each sample."""
 
     producer: Producer
-    run_id: str
-    eval_set_id: str | None
 
     def signal(
         self,
@@ -127,33 +102,25 @@ class InspectSignals:
             type, subject, time, data, subject=subject, dataschema=DATASCHEMA, originid=originid
         )
 
-    def task_start(self, spec: EvalSpec, plan: EvalPlan) -> Signal:
-        data = TaskStart(eval_set_id=self.eval_set_id, run_id=self.run_id, eval_id=spec.eval_id, spec=spec, plan=plan)
-        return self.signal(data.name, task_subject(spec.task_id), spec.created, data.to_json_values())
+    def task_start(self, data: hooks.TaskStart) -> Signal:
+        return self.signal("task_start", task_subject(data.spec.task_id), data.spec.created, data_values(data))
 
-    def task_end(self, log: EvalLog) -> Signal:
-        header = log.model_copy(update={"samples": None})
+    def task_end(self, data: hooks.TaskEnd) -> Signal:
         # The log of a killed run has no completion time.
-        time = header.stats.completed_at or header.stats.started_at or header.eval.created
-        data = TaskEnd(eval_set_id=self.eval_set_id, run_id=self.run_id, eval_id=header.eval.eval_id, log=header)
-        return self.signal(data.name, task_subject(header.eval.task_id), time, data.to_json_values())
+        time = data.log.stats.completed_at or data.log.stats.started_at or data.log.eval.created
+        return self.signal("task_end", task_subject(data.log.eval.task_id), time, data_values(data))
 
-    def sample_end(self, eval_id: str, sample_uuid: str, sample: EvalSample) -> Signal:
+    def sample_end(self, data: hooks.SampleEnd) -> Signal:
+        sample = data.sample
         # A retried sample keeps events of its failed attempts in `error_retries`. Their provider calls
-        # refer to text in the sample's attachments, so resolve the attachments before dropping them.
-        resolved = resolve_sample_attachments(sample.model_copy(update={"events": [], "events_data": None}), "full")
-        data = SampleEnd(
-            eval_set_id=self.eval_set_id,
-            run_id=self.run_id,
-            eval_id=eval_id,
-            sample_id=sample_uuid,
-            sample=resolved.model_copy(update={"attachments": {}}),
-        )
+        # refer to text in the sample's attachments, so resolve the attachments. The events have their own signals.
+        resolved = resolve_sample_attachments(sample.model_copy(update={"events": []}), "full")
         # A sample logged before Inspect 0.3.154 has no `completed_at`.
         time = sample.completed_at or (sample.events[-1].timestamp if sample.events else sample.started_at)
         if time is None:
-            raise ValueError(f"sample {sample_uuid} has no completion time, start time or events")
-        return self.signal(data.name, sample_subject(sample_uuid), time, data.to_json_values())
+            raise ValueError(f"sample {data.sample_id} has no completion time, start time or events")
+        values = data_values(dataclasses.replace(data, sample=resolved))
+        return self.signal("sample_end", sample_subject(data.sample_id), time, values)
 
 
 class SampleEvents:
@@ -171,9 +138,9 @@ class SampleEvents:
     def _condensed(self, event: ModelEvent, out: list[Signal]) -> ModelEvent:
         """Return the model event with its messages replaced by indexes. Append a signal to `out` for each new message."""
 
-        def add(data: Message | CallMessage) -> int:
-            values = data.to_json_values()
-            out.append(self._signals.signal(data.name, self._subject, event.timestamp, values))
+        def add(name: str, data: Message | CallMessage) -> int:
+            values = data_values(data)
+            out.append(self._signals.signal(name, self._subject, event.timestamp, values))
             return data.index
 
         return condense_model_event_with_indices(
@@ -182,8 +149,8 @@ class SampleEvents:
             calls=self._calls,
             walk_message=lambda message: message,
             walk_call_message=lambda message: message,
-            add_message=lambda _hash, message: add(Message(index=self._messages.size, message=message)),
-            add_call=lambda _hash, message: add(CallMessage(index=self._calls.size, message=message)),
+            add_message=lambda _hash, message: add("message", Message(self._messages.size, message)),
+            add_call=lambda _hash, message: add("call_message", CallMessage(self._calls.size, message)),
         )
 
     def signals(self, event: Event) -> list[Signal]:

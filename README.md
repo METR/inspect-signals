@@ -6,7 +6,7 @@
 
 ```
 uv pip install "metr-signals @ git+https://github.com/METR/inspect-signals" \
-  "inspect-ai @ git+https://github.com/METR/inspect_ai@6061e03e430535735a63c68d4e2f335fc2646e10"
+  "inspect-ai @ git+https://github.com/METR/inspect_ai@67e16d86f8ab4673504dbc39c439cb7d677bdaa8"
 ```
 
 The package needs an Inspect build with [METR/inspect_ai#60](https://github.com/METR/inspect_ai/pull/60). The second line installs that pull request's head, until a `hawk-pin` branch has it. With stock Inspect, `metr_signals.inspect` fails to import.
@@ -15,8 +15,8 @@ The package needs an Inspect build with [METR/inspect_ai#60](https://github.com/
 
 [`src/metr_signals/signal.openapi.yaml`](src/metr_signals/signal.openapi.yaml) is the signal's schema: a CloudEvents 1.0 event with the spec's attributes. Generate a type from it in any language. `metr_signals.Signal` is the Python type: `just generate` writes its model from the schema, and `just lint` fails if the model is out of date.
 
-- `Signal.to_json()` returns one line of strict JSON in ASCII, and `Signal.from_json()` parses it. An attribute the schema does not name is kept.
-- `Producer(source_prefix, job).signal(type, stream, time, data)` returns the next signal of the stream `<source_prefix>/<stream>`. Each stream is numbered from 1. In `data`, a number that JSON cannot represent is written as `{"$numberDouble": "NaN"}`, and `decode_data` reverses it.
+- `Signal.to_json()` returns one line of strict JSON in ASCII, and `Signal.from_json()` parses it. On the line, a number that JSON cannot represent is `{"$numberDouble": "NaN"}`; in memory it is the float. An attribute the schema does not name is kept.
+- `Producer(source_prefix, job).signal(type, stream, time, data)` returns the next signal of the stream `<source_prefix>/<stream>`. Each stream is numbered from 1.
 
 ## Exporters
 
@@ -26,7 +26,7 @@ The package needs an Inspect build with [METR/inspect_ai#60](https://github.com/
 
 ## Inspect's signals
 
-`metr_signals.inspect.signals_from_log(path)` yields the signals of a finished `.eval` log. Every type is `org.metr.inspect.<name>.v1`. `metr_signals.inspect.produce` has a pydantic model for the `data` of each type that is not an Inspect event.
+`metr_signals.inspect.signals_from_log(path)` yields the signals of a finished `.eval` log. Every type is `org.metr.inspect.<name>.v1`. For the start and end types, `data` is the fields of what Inspect passes the hook of that name (`inspect_ai.hooks.TaskStart` and so on).
 
 | `<name>` | `data` | Stream |
 |---|---|---|
