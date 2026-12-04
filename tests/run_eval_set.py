@@ -9,5 +9,5 @@ from tests import tasks
 
 if __name__ == "__main__":
     model = get_model("mockllm/model", custom_outputs=tasks.scripted)
-    task = tasks.kitchen_task(14)
+    task = tasks.scripted_task(14)
     eval_set(task, model=model, log_dir=sys.argv[1], display="none", max_samples=1, retry_on_error=1, log_buffer=1)

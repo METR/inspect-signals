@@ -46,7 +46,7 @@ def test_a_live_runs_signals_rebuild_its_log(
     if job:
         monkeypatch.setenv("METR_SIGNALS_JOB", job)
 
-    log = tasks.run_kitchen(tmp_path / "logs", message_limit)
+    log = tasks.run_scripted_task(tmp_path / "logs", message_limit)
 
     signals = read_signals(live)
     assert log.status == "success" and signals_rebuild_log(live, log, tmp_path)
@@ -73,7 +73,7 @@ def test_a_destination_that_cannot_be_written_leaves_the_run_as_it_was(
     monkeypatch.setenv("METR_SIGNALS_TO", address if "://" in address else str(tmp_path / address))
 
     with caplog.at_level(logging.ERROR, logger="metr_signals.inspect.hook"):
-        log = tasks.run_kitchen(tmp_path / "logs")
+        log = tasks.run_scripted_task(tmp_path / "logs")
 
     assert log.status == "success" and len(log.samples or []) == 6
     messages = [record.getMessage() for record in caplog.records if record.name == "metr_signals.inspect.hook"]
@@ -83,7 +83,7 @@ def test_a_destination_that_cannot_be_written_leaves_the_run_as_it_was(
 def test_a_task_retried_by_eval_set(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     live, log_dir = tmp_path / "signals", str(tmp_path / "logs")
     monkeypatch.setenv("METR_SIGNALS_TO", str(live))
-    task, model = tasks.kitchen_task(14), get_model("mockllm/model", custom_outputs=tasks.scripted)
+    task, model = tasks.scripted_task(14), get_model("mockllm/model", custom_outputs=tasks.scripted)
 
     # Sample k2 fails, which fails the task. `eval_set()` runs the task again under a new eval id,
     # with the samples that did not finish.
