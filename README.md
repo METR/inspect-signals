@@ -62,7 +62,7 @@ metr-signals check <log.eval> [<log.eval> ...]
 - Rebuilding a log holds every signal of the directory in memory. In the end-to-end runs, 163 MB of signals peaked at 7.6 GB ([PLT-1488](https://linear.app/metrevals/issue/PLT-1488)).
 - A stream that loses its last signals has no hole in `sequence`, so the loss is not detected ([PLT-1488](https://linear.app/metrevals/issue/PLT-1488)).
 - `signals_from_log` reads `.eval` logs only.
-- NaN or an infinity in a field Inspect types as `Any`, such as a sample's or a message's `metadata`, is written as null ([PLT-1488](https://linear.app/metrevals/issue/PLT-1488)).
+- NaN or an infinity in a sample's or a message's `metadata` is written as null in the `sample_init` event and in `message` signals; `sample_end` keeps it ([PLT-1488](https://linear.app/metrevals/issue/PLT-1488)).
 - A tool call whose arguments are exactly `{"$numberDouble": "NaN"}` reads back as a number, and the log then fails to rebuild ([PLT-1488](https://linear.app/metrevals/issue/PLT-1488)).
 
 ## Develop
