@@ -1,8 +1,4 @@
-"""Register the hook. Inspect imports this module through the `inspect_ai` entry point.
-
-Inspect prefixes a hook's name with its package, so the hook is `metr_signals/signals`. Set
-INSPECT_REQUIRED_HOOKS="metr_signals/signals" to make an eval fail at startup if the hook is missing.
-"""
+"""Register the hook as `metr_signals/signals`. Inspect imports this module through the `inspect_ai` entry point."""
 
 from inspect_ai.hooks import hooks
 
