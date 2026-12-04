@@ -1,7 +1,9 @@
 """The scripted task the tests run."""
 
+import os
 from pathlib import Path
 
+import anyio
 from inspect_ai import Epochs, Task
 from inspect_ai import eval as inspect_eval
 from inspect_ai.dataset import Sample
@@ -43,10 +45,12 @@ def add():
         """
         nonlocal has_failed
         await sandbox().exec(["true"])
-        if x == 20 and not has_failed:
-            # Sample k2 fails its first call.
-            has_failed = True
-            raise RuntimeError("scripted failure, first call only")
+        if x == 20:
+            # Sample k2. Slow its tool call so a test can kill the run during it, and fail its first call.
+            await anyio.sleep(float(os.environ.get("TEST_SLOW_SECONDS", "0")))
+            if not has_failed:
+                has_failed = True
+                raise RuntimeError("scripted failure, first call only")
         return x + y
 
     return execute

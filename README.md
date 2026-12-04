@@ -82,7 +82,7 @@ metr-signals check <log.eval> [<log.eval> ...]
 - An event recorded from another thread while the hook is writing is not delivered to the hook, because Inspect's guard against re-entry is per transcript ([PLT-1488](https://linear.app/metrevals/issue/PLT-1488)).
 - With `log_images` off, a text result that is a data URI differs from Inspect's log ([PLT-1488](https://linear.app/metrevals/issue/PLT-1488)).
 - `signals_from_log` reads `.eval` logs only. With `log_format="json"`, the hook's `task_end` has no `reductions`, so the rebuilt log lacks them ([PLT-1488](https://linear.app/metrevals/issue/PLT-1488)).
-- NaN or an infinity in a field Inspect types as `Any`, such as a sample's or a message's `metadata`, is written as null ([PLT-1488](https://linear.app/metrevals/issue/PLT-1488)).
+- NaN or an infinity in a sample's or a message's `metadata` is written as null in the `sample_init` event and in `message` signals; `sample_end` keeps it ([PLT-1488](https://linear.app/metrevals/issue/PLT-1488)).
 - A tool call whose arguments are exactly `{"$numberDouble": "NaN"}` reads back as a number, and the log then fails to rebuild ([PLT-1488](https://linear.app/metrevals/issue/PLT-1488)).
 
 ## Develop

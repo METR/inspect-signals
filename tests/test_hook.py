@@ -1,11 +1,15 @@
 import logging
+import os
+import subprocess
+import sys
+import time
 from pathlib import Path
 
 import pytest
 from inspect_ai import Task, eval_set
 from inspect_ai import eval as inspect_eval
 from inspect_ai.dataset import Sample
-from inspect_ai.log import EvalLog, read_eval_log_sample_summaries, write_eval_log
+from inspect_ai.log import EvalLog, read_eval_log, read_eval_log_sample_summaries, write_eval_log
 from inspect_ai.model import get_model
 from inspect_ai.solver import generate
 
@@ -89,6 +93,33 @@ def test_a_task_retried_by_eval_set(tmp_path: Path, monkeypatch: pytest.MonkeyPa
 
     assert success and len(logs) == 1 and signals_rebuild_log(live, logs[0], tmp_path)
     assert [name_of(s) for s in read_signals(live)].count("task_end") == 2
+
+
+def test_a_run_killed_in_the_middle_of_a_sample_and_started_again(tmp_path: Path) -> None:
+    live, log_dir, repository = tmp_path / "signals", tmp_path / "logs", Path(__file__).parent.parent
+    command = [sys.executable, "-m", "tests.run_eval_set", str(log_dir)]
+    env = {**os.environ, "METR_SIGNALS_TO": str(live), "METR_SIGNALS_JOB": ""}
+
+    def second_sample_in_tool_call() -> bool:
+        signals = read_signals(live)
+        tool_data = [s.data or {} for s in signals if name_of(s) == "tool"]
+        a_sample_ended = any(name_of(s) == "sample_end" for s in signals)
+        return a_sample_ended and bool(tool_data) and bool(tool_data[-1].get("pending"))
+
+    first_run = subprocess.Popen(command, cwd=repository, env={**env, "TEST_SLOW_SECONDS": "300"})
+    try:
+        deadline = time.monotonic() + 90
+        while not second_sample_in_tool_call():
+            assert first_run.poll() is None and time.monotonic() < deadline, "the first run never reached the slow tool"
+            time.sleep(0.2)
+    finally:
+        first_run.kill()
+        first_run.wait()
+    subprocess.run(command, cwd=repository, env=env, check=True, timeout=120)
+
+    log = read_eval_log(str(max(log_dir.glob("*.eval"))), header_only=True)
+    assert signals_rebuild_log(live, log, tmp_path)
+    assert len({s.source.split("/")[2] for s in read_signals(live)}) == 2, "each run writes under its own `source`"
 
 
 def test_a_sample_whose_sandbox_setup_fails_is_written_when_it_ends(
