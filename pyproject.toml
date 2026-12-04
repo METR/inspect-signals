@@ -4,7 +4,7 @@ version = "0.0.1"
 description = "CloudEvents signals, exporters for them, and an Inspect hook that produces them."
 readme = "README.md"
 requires-python = ">=3.13"
-dependencies = ["inspect-ai>=0.3.292", "pydantic>=2.9"]
+dependencies = ["pydantic>=2.9"]
 
 [dependency-groups]
 dev = ["pytest>=8", "ruff>=0.8", "basedpyright>=1.20", "datamodel-code-generator[ruff]>=0.100"]
@@ -15,11 +15,6 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/metr_signals"]
-
-# The Inspect build Hawk pins (hawk/pyproject.toml). The library uses a few private Inspect
-# functions, so its tests must run on the build the runner uses.
-[tool.uv.sources]
-inspect-ai = { url = "https://github.com/METR/inspect_ai/releases/download/hawk-wheels/20261127155317-89dafbcb6af4/inspect_ai-0.3.293.dev19%2Bg89dafbcb6-py3-none-any.whl" }
 
 [tool.datamodel-codegen]
 input = "src/metr_signals/signal.openapi.yaml"
