@@ -18,52 +18,40 @@ _NUMBER_DOUBLE = "$numberDouble"
 _NON_FINITE = {"NaN": math.nan, "Infinity": math.inf, "-Infinity": -math.inf}
 
 
+def _encode_non_finite(value: JsonValue) -> JsonValue:
+    """Return `value` with NaN and the infinities replaced by `{"$numberDouble": "NaN"}`, MongoDB Extended JSON's form."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return {_NUMBER_DOUBLE: "NaN" if math.isnan(value) else "Infinity" if value > 0 else "-Infinity"}
+    if isinstance(value, dict):
+        return {key: _encode_non_finite(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_encode_non_finite(item) for item in value]
+    return value
+
+
+def _decode_non_finite(value: dict[str, JsonValue]) -> JsonValue:
+    """Return the float that `{"$numberDouble": ...}` stands for. Return any other JSON object as it is."""
+    number = value.get(_NUMBER_DOUBLE)
+    if len(value) == 1 and isinstance(number, str) and number in _NON_FINITE:
+        return _NON_FINITE[number]
+    return value
+
+
 class Signal(_GeneratedSignal):
-    """A signal. `signal.openapi.yaml` defines its attributes; this class adds the JSON encoding."""
+    """A signal. `signal.openapi.yaml` defines its attributes; this class adds the JSON encoding.
+
+    In memory `data` holds NaN and the infinities as floats. A JSON line holds each as `{"$numberDouble": "NaN"}`.
+    """
 
     def to_json(self) -> str:
-        """Return the signal as one line of strict JSON in ASCII.
-
-        Raise `ValueError` if `data` holds a NaN or an infinity that `encode_data` has not replaced.
-        """
-        attributes = self.model_dump(exclude_none=True)
+        """Return the signal as one line of strict JSON in ASCII."""
+        attributes = _encode_non_finite(self.model_dump(exclude_none=True))
         return json.dumps(attributes, default=to_jsonable_python, allow_nan=False, separators=(",", ":"))
 
     @classmethod
     def from_json(cls, line: str | bytes) -> Signal:
         # `json.loads` accepts the escape of a lone surrogate. pydantic's JSON parser rejects it.
-        return cls.model_validate(json.loads(line))
-
-
-def _encode_value(value: JsonValue) -> JsonValue:
-    if isinstance(value, float) and not math.isfinite(value):
-        return {_NUMBER_DOUBLE: "NaN" if math.isnan(value) else "Infinity" if value > 0 else "-Infinity"}
-    if isinstance(value, dict):
-        return {key: _encode_value(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_encode_value(item) for item in value]
-    return value
-
-
-def _decode_value(value: JsonValue) -> JsonValue:
-    if isinstance(value, dict):
-        number = value.get(_NUMBER_DOUBLE)
-        if len(value) == 1 and isinstance(number, str) and number in _NON_FINITE:
-            return _NON_FINITE[number]
-        return {key: _decode_value(item) for key, item in value.items()}
-    if isinstance(value, list):
-        return [_decode_value(item) for item in value]
-    return value
-
-
-def encode_data(data: dict[str, JsonValue]) -> dict[str, JsonValue]:
-    """Return `data` with NaN and the infinities replaced by `{"$numberDouble": "NaN"}`, MongoDB Extended JSON's form."""
-    return {key: _encode_value(value) for key, value in data.items()}
-
-
-def decode_data(data: dict[str, JsonValue]) -> dict[str, JsonValue]:
-    """Return `data` with each `{"$numberDouble": ...}` replaced by its float."""
-    return {key: _decode_value(value) for key, value in data.items()}
+        return cls.model_validate(json.loads(line, object_hook=_decode_non_finite))
 
 
 class Producer:
@@ -107,5 +95,5 @@ class Producer:
             subject=subject,
             job=self.job,
             originid=originid,
-            data=encode_data(data),
+            data=data,
         )

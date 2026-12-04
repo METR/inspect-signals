@@ -16,12 +16,12 @@ from metr_signals.signal import Signal
 
 def _format_signal(signal: Signal) -> str:
     data = signal.data or {}
-    # Collapse whitespace and escape what the terminal cannot encode, so each signal prints on one line.
-    label = " ".join(str(data.get("function") or data.get("model") or data.get("name") or "").split())
+    label = str(data.get("function") or data.get("model") or data.get("name") or "")
     status = "in progress" if data.get("pending") else ""
     stream_kind, _, stream_id = signal.source.rpartition("/")
     line = f"{stream_kind.rpartition('/')[2]}/{stream_id[:8]:<9} {signal.sequence[-4:]}  {name_of(signal):<22} {label[:28]:<28} {status}"
-    return line.rstrip().encode(errors="backslashreplace").decode()
+    # A model chooses a tool's name. Escape what is not printable, so a newline or a terminal escape stays on its line.
+    return "".join(c if c.isprintable() else c.encode("unicode_escape").decode() for c in line.rstrip())
 
 
 @click.group()
@@ -33,11 +33,7 @@ def main() -> None:
 @click.argument("directory")
 def show(directory: str) -> None:
     """Print one line per signal in DIRECTORY, ordered by file name, then by line."""
-    try:
-        signals = read_signals(directory)
-    except FileNotFoundError as error:
-        raise click.ClickException(str(error)) from error
-    for signal in signals:
+    for signal in read_signals(directory):
         click.echo(_format_signal(signal))
 
 
