@@ -89,7 +89,7 @@ def scripted(
     return ModelOutput(model="mockllm/model", choices=[ChatCompletionChoice(message=message, stop_reason="tool_calls")])
 
 
-def kitchen_task(message_limit: int) -> Task:
+def scripted_task(message_limit: int) -> Task:
     """Return the scripted task.
 
     It has a sandbox with a file written at setup, an image in an input, a tool that runs a command
@@ -111,12 +111,12 @@ def kitchen_task(message_limit: int) -> Task:
     )
 
 
-def run_kitchen(log_dir: Path, message_limit: int = 14) -> EvalLog:
+def run_scripted_task(log_dir: Path, message_limit: int = 14) -> EvalLog:
     """Run the scripted task once, with images left out of the log: six samples, one of them retried after an error.
 
     A limit of 14 messages stops sample k3 after six tool calls.
     """
-    task, model = kitchen_task(message_limit), get_model("mockllm/model", custom_outputs=scripted)
+    task, model = scripted_task(message_limit), get_model("mockllm/model", custom_outputs=scripted)
     [log] = inspect_eval(
         task, model=model, log_dir=str(log_dir), display="none", log_model_api=True, retry_on_error=1, log_images=False
     )
