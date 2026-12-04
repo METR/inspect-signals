@@ -6,6 +6,7 @@ import dataclasses
 import datetime
 import io
 import json
+import logging
 import urllib.parse
 import uuid
 from collections.abc import Sequence
@@ -13,6 +14,8 @@ from pathlib import Path
 from typing import Protocol
 
 from metr_signals.signal import Signal
+
+logger = logging.getLogger(__name__)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -25,7 +28,7 @@ class Failure:
 
 
 class Exporter(Protocol):
-    """OpenTelemetry's exporter interface, for signals."""
+    """A destination for signals. Follows OpenTelemetry's `SpanExporter`."""
 
     def export(self, signals: Sequence[Signal]) -> list[Failure]:
         """Write signals in order and block until the destination answers. Return a `Failure` for each signal not written."""
@@ -42,8 +45,7 @@ class DirectoryExporter:
 
     def __init__(self, directory: str | Path) -> None:
         self.directory = Path(directory)
-        self._file: io.FileIO | None = None
-        self._last_write_failed = False
+        self._file: io.TextIOWrapper | None = None
 
     def export(self, signals: Sequence[Signal]) -> list[Failure]:
         failures: list[Failure] = []
@@ -53,25 +55,20 @@ class DirectoryExporter:
             try:
                 lines.append(signal.to_json() + "\n")
                 sent.append(signal)
-            except (TypeError, ValueError) as error:
+            except ValueError as error:
                 failures.append(Failure(signal, False, f"not JSON: {error}"))
         try:
             file = self._file or self._open()
-            # A failed write can leave a partial line. Start a new line so these signals are not appended to it.
-            unwritten = memoryview((("\n" if self._last_write_failed else "") + "".join(lines)).encode())
-            while unwritten:
-                unwritten = unwritten[file.write(unwritten) :]
-            self._last_write_failed = False
+            file.write("".join(lines))
+            file.flush()
         except OSError as error:
-            self._last_write_failed = self._file is not None
             failures += [Failure(signal, True, str(error)) for signal in sent]
         return failures
 
-    def _open(self) -> io.FileIO:
+    def _open(self) -> io.TextIOWrapper:
         self.directory.mkdir(parents=True, exist_ok=True)
         started = datetime.datetime.now(datetime.UTC).strftime("%Y%m%dT%H%M%S.%fZ")
-        # Unbuffered, so the operating system has every byte when `export` returns.
-        self._file = (self.directory / f"{started}-{uuid.uuid4().hex[:8]}.jsonl").open("ab", buffering=0)
+        self._file = (self.directory / f"{started}-{uuid.uuid4().hex[:8]}.jsonl").open("a", encoding="utf-8")
         return self._file
 
     def shutdown(self) -> None:
@@ -81,19 +78,19 @@ class DirectoryExporter:
 
 
 def _local_directory(address: str | Path) -> Path:
-    url = urllib.parse.urlsplit(str(address))
-    if url.scheme == "file" and url.netloc in ("", "localhost"):
-        return Path(urllib.parse.unquote(url.path))
-    if url.scheme or not str(address):
+    scheme = urllib.parse.urlsplit(str(address)).scheme
+    if scheme == "file":
+        return Path.from_uri(str(address))
+    if scheme or not str(address):
         raise NotImplementedError(f"{str(address)!r} is not a local directory, the only kind of address so far")
     return Path(address)
 
 
 def open_exporter(address: str) -> Exporter:
-    """Return the exporter for an address: a local directory, given as a path or a `file://` URL.
+    """Return the exporter for `address`, a local directory given as a path or a `file://` URL.
 
-    Raise `NotImplementedError` for any other scheme (`s3://…`, `arn:…`) and for an empty address.
-    The exporter for the Signal Stream is https://linear.app/metrevals/issue/PLT-1487.
+    Raise `NotImplementedError` for any other address. The exporter for the Signal Stream is
+    https://linear.app/metrevals/issue/PLT-1487.
     """
     return DirectoryExporter(_local_directory(address))
 
@@ -101,7 +98,7 @@ def open_exporter(address: str) -> Exporter:
 def read_signals(address: str | Path) -> list[Signal]:
     """Return the signals in a local directory, ordered by file name, then by line.
 
-    Skip a line that is not JSON: a killed exporter or a failed write leaves a truncated line.
+    Skip a line that is not JSON, with a warning: a killed exporter leaves its last line truncated.
     Raise `FileNotFoundError` if the directory does not exist.
     """
     directory = _local_directory(address)
@@ -109,11 +106,13 @@ def read_signals(address: str | Path) -> list[Signal]:
         raise FileNotFoundError(f"{directory} is not a directory")
     signals: list[Signal] = []
     for path in sorted(directory.glob("*.jsonl")):
+        skipped_count = 0
         with path.open("rb") as file:
             for line in file:
-                if line.strip():
-                    try:
-                        signals.append(Signal.from_json(line))
-                    except (json.JSONDecodeError, UnicodeDecodeError):
-                        continue
+                try:
+                    signals.append(Signal.from_json(line))
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    skipped_count += 1
+        if skipped_count:
+            logger.warning("%s: skipped %d line(s) that are not JSON", path, skipped_count)
     return signals

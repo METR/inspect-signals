@@ -167,6 +167,8 @@ class InspectSignals:
         originid: str | None = None,
     ) -> Signal:
         type = f"{TYPE_PREFIX}{name}{TYPE_VERSION}"
+        if isinstance(time, str):  # a log holds its own times as text
+            time = datetime.datetime.fromisoformat(time)
         return self.producer.signal(
             type, subject, time, data, subject=subject, dataschema=DATASCHEMA, originid=originid
         )

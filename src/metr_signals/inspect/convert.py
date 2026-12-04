@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import itertools
+import uuid
 from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import ClassVar, NamedTuple
@@ -154,7 +155,7 @@ def logs_from_signals(signals: Iterable[Signal]) -> list[EvalLog]:
     Raise `ValueError` if a stream that a log is rebuilt from has a hole.
     """
     stream_by_subject: dict[str, list[Signal]] = {}
-    seen_ids: set[str] = set()
+    seen_ids: set[uuid.UUID] = set()
     for signal in signals:
         if signal.subject is not None and signal.id not in seen_ids:
             seen_ids.add(signal.id)
