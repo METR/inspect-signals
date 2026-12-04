@@ -6,7 +6,7 @@ import pydantic
 import pytest
 from pydantic import JsonValue
 
-from metr_signals import Producer, Signal, decode_data
+from metr_signals import Producer, Signal
 
 NOW = datetime.datetime(2026, 12, 3, 18, 4, 11, tzinfo=datetime.UTC)
 
@@ -15,13 +15,9 @@ def test_a_signal_reads_back_as_it_was_written() -> None:
     data: dict[str, JsonValue] = {"score": math.nan, "bounds": [math.inf, -math.inf], "text": "half a pair: \ud83d ✓"}
     signal = Producer("/inspect/run").signal("org.metr.inspect.score.v1", "sample/a", NOW, data, originid="event-1")
     line = signal.to_json()
-    assert line.isascii() and '"time":"2026-12-03T18:04:11Z"' in line
-    back = Signal.from_json(line)
-    assert back == signal
-    decoded = decode_data(back.data or {})
-    score = decoded.pop("score")
-    assert isinstance(score, float) and math.isnan(score)
-    assert decoded == {key: value for key, value in data.items() if key != "score"}
+    assert line.isascii() and '"time":"2026-12-03T18:04:11Z"' in line and '"score":{"$numberDouble":"NaN"}' in line
+    # The signals compare equal although NaN is unequal to itself, because both hold the one `math.nan` object.
+    assert Signal.from_json(line) == signal
 
     # A CloudEvents extension attribute is kept. A line without a required attribute is refused.
     extended = {**json.loads(line), "traceparent": "00-ab"}

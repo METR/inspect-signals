@@ -19,7 +19,7 @@ packages = ["src/metr_signals"]
 # The Inspect build Hawk pins (hawk/pyproject.toml) plus METR/inspect_ai#60, which makes public what
 # this package needs: the message pool indexes.
 [tool.uv.sources]
-inspect-ai = { git = "https://github.com/METR/inspect_ai", rev = "6061e03e430535735a63c68d4e2f335fc2646e10" }
+inspect-ai = { git = "https://github.com/METR/inspect_ai", rev = "67e16d86f8ab4673504dbc39c439cb7d677bdaa8" }
 
 [tool.datamodel-codegen]
 input = "src/metr_signals/signal.openapi.yaml"
@@ -33,7 +33,6 @@ use-union-operator = true
 use-standard-collections = true
 enable-faux-immutability = true
 enum-field-as-literal = "all"
-untyped-value-type = "pydantic.JsonValue"
 disable-timestamp = true
 formatters = ["ruff-format", "ruff-check"]
 
