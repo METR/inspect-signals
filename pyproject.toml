@@ -4,7 +4,7 @@ version = "0.0.1"
 description = "Signals (CloudEvents 1.0), where they go, and Inspect as a producer of them."
 readme = "README.md"
 requires-python = ">=3.13"
-dependencies = ["inspect-ai>=0.3.292", "pydantic>=2.9"]
+dependencies = ["inspect-ai>=0.3.292", "pydantic>=2.9", "jsonpatch>=1.32"]
 
 [dependency-groups]
 dev = ["pytest>=8", "ruff>=0.8", "basedpyright>=1.20", "datamodel-code-generator[ruff]>=0.100"]
@@ -16,10 +16,10 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = ["src/metr_signals"]
 
-# The Inspect build Hawk pins (hawk/pyproject.toml) plus METR/inspect_ai#60, which makes public
-# what this package needs: Transcript.subscribe() and the message numbering in inspect_ai.log.
+# The Inspect build Hawk pins (hawk/pyproject.toml) plus METR/inspect_ai#60, which makes public what
+# this package needs: the message pool indexes.
 [tool.uv.sources]
-inspect-ai = { git = "https://github.com/METR/inspect_ai", rev = "24dd3d2ab87d4db880f1f5e8d3e2cd471688614e" }
+inspect-ai = { git = "https://github.com/METR/inspect_ai", rev = "6061e03e430535735a63c68d4e2f335fc2646e10" }
 
 [tool.datamodel-codegen]
 input = "src/metr_signals/signal.openapi.yaml"
@@ -32,7 +32,6 @@ field-constraints = true
 use-union-operator = true
 use-standard-collections = true
 enable-faux-immutability = true
-use-default = true
 enum-field-as-literal = "all"
 untyped-value-type = "pydantic.JsonValue"
 disable-timestamp = true
@@ -42,7 +41,17 @@ formatters = ["ruff-format", "ruff-check"]
 line-length = 120
 
 [tool.basedpyright]
-typeCheckingMode = "standard"
+ignore = ["src/metr_signals/_signal_model.py"]
+reportAny = false
+reportExplicitAny = false
+reportUnusedCallResult = false
+
+[[tool.basedpyright.executionEnvironments]]
+root = "tests"
+extraPaths = ["."]
+reportUnknownVariableType = false
+reportUnusedParameter = false
+reportPrivateUsage = false
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -5,35 +5,29 @@ from __future__ import annotations
 import datetime
 import json
 import math
-import re
 import uuid
 from collections import defaultdict
 
 from pydantic import JsonValue
+from pydantic_core import to_jsonable_python
 
-from metr_signals import _signal_model
+from metr_signals._signal_model import Signal as _GeneratedSignal
 
-DEFAULT_COMPARTMENT = "default"
-_ID_NAMESPACE = uuid.UUID("5d0e7c1e-3f0a-4a57-9a56-2f1d1c3c8a10")
+_DEFAULT_COMPARTMENT = "default"
 _NUMBER_DOUBLE = "$numberDouble"
 _NON_FINITE = {"NaN": math.nan, "Infinity": math.inf, "-Infinity": -math.inf}
-_LONE_SURROGATE = re.compile("[\ud800-\udfff]")
 
 
-class Signal(_signal_model.Signal):
-    """The model generated from `signal.openapi.yaml`, with its JSON form."""
+class Signal(_GeneratedSignal):
+    """A signal. `signal.openapi.yaml` defines its attributes; this class adds the JSON encoding."""
 
     def to_json(self) -> str:
-        """Return the signal as one line of strict JSON.
+        """Return the signal as one line of strict JSON in ASCII.
 
-        Raise `ValueError` or `TypeError` if `data` holds a value JSON cannot represent.
+        Raise `ValueError` if `data` holds a NaN or an infinity that `encode_data` has not replaced.
         """
         attributes = self.model_dump(exclude_none=True)
-        line = json.dumps(attributes, allow_nan=False, separators=(",", ":"), ensure_ascii=False)
-        # A tool can return a lone surrogate, which UTF-8 cannot encode. Write such a line with `\u` escapes.
-        if _LONE_SURROGATE.search(line):
-            line = json.dumps(attributes, allow_nan=False, separators=(",", ":"), ensure_ascii=True)
-        return line
+        return json.dumps(attributes, default=to_jsonable_python, allow_nan=False, separators=(",", ":"))
 
     @classmethod
     def from_json(cls, line: str | bytes) -> Signal:
@@ -75,40 +69,40 @@ def decode_data(data: dict[str, JsonValue]) -> dict[str, JsonValue]:
 class Producer:
     """Create signals for one producer, numbering them from 1 within each `source`.
 
-    `source_prefix` is the part of every `source` that the producer's credential vouches for
-    (`/runner/<job>/<run>` for a Hawk runner). `job` is the Hawk job the signals belong to, if any.
+    `source_prefix` starts every `source`: what the producer's credential vouches for, then an id
+    that is new each time the producer starts (a Hawk runner's is `/runner/<job>/<run>`). `job` is
+    the Hawk job the signals belong to, if any.
     """
 
     def __init__(self, source_prefix: str, job: str | None = None) -> None:
-        self.source_prefix = source_prefix
-        self.job = job
+        self.source_prefix: str = source_prefix
+        self.job: str | None = job
         self._count_by_source: defaultdict[str, int] = defaultdict(int)
 
     def signal(
         self,
         type: str,
         stream: str,
-        time: datetime.datetime | str,
+        time: datetime.datetime,
         data: dict[str, JsonValue],
         *,
         subject: str | None = None,
         dataschema: str | None = None,
         originid: str | None = None,
     ) -> Signal:
-        """Return the next signal of the stream `<source_prefix>/<stream>`."""
-        if isinstance(time, datetime.datetime) and time.utcoffset() is None:
-            raise ValueError("a signal's time needs a UTC offset: RFC 3339 has no local time")
+        """Return the next signal of the stream `<source_prefix>/<stream>`. `time` needs a UTC offset."""
         source = f"{self.source_prefix}/{stream}"
         self._count_by_source[source] += 1
         sequence = f"{self._count_by_source[source]:010d}"
         return Signal(
+            specversion="1.0",
             # The id is derived from source and sequence, so a signal written twice has one id.
-            id=str(uuid.uuid5(_ID_NAMESPACE, f"{source}|{sequence}")),
+            id=uuid.uuid5(uuid.NAMESPACE_URL, f"{source}#{sequence}"),
             source=source,
             sequence=sequence,
             type=type,
-            time=time if isinstance(time, str) else time.isoformat(),
-            compartment=DEFAULT_COMPARTMENT,
+            time=time,
+            compartment=_DEFAULT_COMPARTMENT,
             dataschema=dataschema,
             subject=subject,
             job=self.job,

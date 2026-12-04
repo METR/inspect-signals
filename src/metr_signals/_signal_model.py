@@ -4,26 +4,34 @@
 from __future__ import annotations
 
 from typing import Annotated, Literal
+from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, JsonValue
 
 
 class Signal(BaseModel):
     model_config = ConfigDict(
+        extra="allow",
         frozen=True,
     )
-    specversion: Literal["1.0"] = "1.0"
-    id: Annotated[str, Field(description="This signal, unique everywhere.")]
+    specversion: Literal["1.0"]
+    id: Annotated[UUID, Field(description="This signal, unique everywhere.")]
     source: Annotated[str, Field(description="The stream it was sent on.")]
     sequence: Annotated[
         str,
         Field(
             description="Its number in that stream. Ten digits, because CloudEvents compares it as text.",
-            pattern="^\\d{10}$",
+            pattern="^[0-9]{10}$",
         ),
     ]
-    type: Annotated[str, Field(description="The format of data, and its version.")]
-    time: Annotated[str, Field(description="When it happened, as an RFC 3339 timestamp.")]
+    type: Annotated[
+        str,
+        Field(
+            description="The format of data, and its version.",
+            pattern="^org\\.metr\\.[a-z0-9_]+\\.[a-z0-9_]+\\.v[0-9]+$",
+        ),
+    ]
+    time: Annotated[AwareDatetime, Field(description="When it happened, as an RFC 3339 timestamp.")]
     compartment: Annotated[str, Field(description="The hard partition it is kept in.")]
     dataschema: Annotated[str | None, Field(description="The release of the format that wrote data.")] = None
     subject: Annotated[str | None, Field(description="The thing it concerns.")] = None

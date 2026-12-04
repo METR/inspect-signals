@@ -768,8 +768,8 @@ wheels = [
 
 [[package]]
 name = "inspect-ai"
-version = "0.3.293.dev21+g24dd3d2ab"
-source = { git = "https://github.com/METR/inspect_ai?rev=24dd3d2ab87d4db880f1f5e8d3e2cd471688614e#24dd3d2ab87d4db880f1f5e8d3e2cd471688614e" }
+version = "0.3.293.dev23+g6061e03e4"
+source = { git = "https://github.com/METR/inspect_ai?rev=6061e03e430535735a63c68d4e2f335fc2646e10#6061e03e430535735a63c68d4e2f335fc2646e10" }
 dependencies = [
     { name = "agent-client-protocol" },
     { name = "aiobotocore" },
@@ -1084,6 +1084,7 @@ version = "0.0.1"
 source = { editable = "." }
 dependencies = [
     { name = "inspect-ai" },
+    { name = "jsonpatch" },
     { name = "pydantic" },
 ]
 
@@ -1097,7 +1098,8 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "inspect-ai", git = "https://github.com/METR/inspect_ai?rev=24dd3d2ab87d4db880f1f5e8d3e2cd471688614e" },
+    { name = "inspect-ai", git = "https://github.com/METR/inspect_ai?rev=6061e03e430535735a63c68d4e2f335fc2646e10" },
+    { name = "jsonpatch", specifier = ">=1.32" },
     { name = "pydantic", specifier = ">=2.9" },
 ]
 

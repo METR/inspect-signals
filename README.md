@@ -1,17 +1,26 @@
 # metr-signals
 
-`metr-signals` implements the signals defined in [Event spec: every signal is a CloudEvent](https://docs.google.com/document/d/1vBdi5TeEicJO2NdFirj_nPfSA5ME8WIBJi8RZinN8Dk/edit), and makes Inspect produce them.
+`metr-signals` implements the signals defined in [Event spec: every signal is a CloudEvent](https://docs.google.com/document/d/1vBdi5TeEicJO2NdFirj_nPfSA5ME8WIBJi8RZinN8Dk/edit), and makes Inspect produce them. [The brief](https://docs.google.com/document/d/1H7o8T8VhAVExh0txhJzyekRH5cA-A68g3Au24qmdkWU/edit) describes the design. The brief's processor, offload and hold are not in this package: they come with the exporter for the Signal Stream ([PLT-1487](https://linear.app/metrevals/issue/PLT-1487)).
+
+## Install
+
+```
+uv pip install "metr-signals @ git+https://github.com/METR/inspect-signals" \
+  "inspect-ai @ git+https://github.com/METR/inspect_ai@6061e03e430535735a63c68d4e2f335fc2646e10"
+```
+
+The package needs an Inspect build with [METR/inspect_ai#60](https://github.com/METR/inspect_ai/pull/60). The second line installs that pull request's head, until a `hawk-pin` branch has it. With stock Inspect, `metr_signals.inspect` fails to import.
 
 ## The signal type
 
 [`src/metr_signals/signal.openapi.yaml`](src/metr_signals/signal.openapi.yaml) is the signal's schema: a CloudEvents 1.0 event with the spec's attributes. Generate a type from it in any language. `metr_signals.Signal` is the Python type: `just generate` writes its model from the schema, and `just lint` fails if the model is out of date.
 
-- `Signal.to_json()` returns one line of strict JSON, and `Signal.from_json()` parses it. `encode_data` writes a number that JSON cannot represent as `{"$numberDouble": "NaN"}`, and `decode_data` reverses it.
-- `Producer(source_prefix, job).signal(type, stream, time, data)` returns the next signal of the stream `<source_prefix>/<stream>`. Each stream is numbered from 1.
+- `Signal.to_json()` returns one line of strict JSON in ASCII, and `Signal.from_json()` parses it. An attribute the schema does not name is kept.
+- `Producer(source_prefix, job).signal(type, stream, time, data)` returns the next signal of the stream `<source_prefix>/<stream>`. Each stream is numbered from 1. In `data`, a number that JSON cannot represent is written as `{"$numberDouble": "NaN"}`, and `decode_data` reverses it.
 
 ## Exporters
 
-- `Exporter` is OpenTelemetry's exporter interface. `export(signals)` blocks until the destination answers and returns a `Failure` for each signal it did not write. `Failure.retriable` is True when sending the signal again could succeed.
+- `Exporter` follows OpenTelemetry's [`SpanExporter`](https://opentelemetry.io/docs/specs/otel/trace/sdk/#span-exporter): `export` and `shutdown`. Unlike it, `export(signals)` returns a `Failure` for each signal it did not write. `Failure.retriable` is True when writing the signal again could succeed.
 - `open_exporter(address)` returns the exporter for an address. The only address so far is a local directory, given as a path or a `file://` URL. `DirectoryExporter` appends to one JSON Lines file per exporter, one line per signal.
 - `read_signals(address)` returns a directory's signals, ordered by file name, then by line.
 
@@ -23,21 +32,29 @@
 |---|---|---|
 | an Inspect event's name (`tool`, `model`, `score`, …) | the event, as Inspect writes it; `originid` is Inspect's id for it | the sample's |
 | `message`, `call_message` | one message of the conversation, or of a raw provider request, with its `index` | the sample's |
-| `sample_attempt_start`, `sample_attempt_end` | the attempt number; the end adds the error and whether Inspect will retry | the sample's |
 | `sample_end` | the finished sample without its events | the sample's |
 | `task_start`, `task_end` | the eval spec and plan; the log's header | the task's |
 
-Each conversation message is sent once. A `model` signal refers to its messages by index: its `input_refs` and `call.call_refs` are index ranges into the sample's `message` and `call_message` signals, as in an `.eval` file. The package needs the Inspect build in [METR/inspect_ai#60](https://github.com/METR/inspect_ai/pull/60).
+- Each conversation message of a sample is written once. A `model` signal refers to its messages by index: its `input_refs` and `call.call_refs` are index ranges into the sample's `message` and `call_message` signals, as in an `.eval` file.
+- `dataschema` is `urn:metr:inspect:<version>`, the Inspect version that wrote `data`. The `v1` in `type` changes only when a consumer would break.
+- Order a stream by `sequence`, not `time`. A signal carries its event's own timestamp, and Inspect sets a model event's timestamp again when the call completes.
+- A converted log's sources start `/log/<eval id>/`.
 
 ## Signals back to a log
 
 `log_from_signals(signals)` rebuilds the log of one task. `logs_from_signals(signals)` rebuilds one log for each task that has ended. A log converted to signals and back has the same JSON as the log Inspect reads.
 
-- An event has a signal for its first report and one for its completion. The rebuilt log keeps the position of the first and the `data` of the last.
-- A sample's events come from its last attempt. A task's samples are, for each sample id and epoch, the sample that ended last across the task's attempts.
-- `logs_from_signals` raises `ValueError` for a stream with a hole in `sequence`, and for a sample whose signals come from more than one stream.
+- `logs_from_signals` raises `ValueError` for a stream with a hole in `sequence`.
 
-`metr_signals.inspect.compare.compare_meaning(original, rebuilt)` returns the paths where two logs differ.
+`metr_signals.inspect.compare.compare_logs(original, rebuilt)` returns the paths where two logs differ.
+
+## Limits
+
+- The only exporter writes to a local directory. An exporter for the Signal Stream, retries, moving large data to storage and holding a run are [PLT-1487](https://linear.app/metrevals/issue/PLT-1487). Until then a failed write loses the signal.
+- Rebuilding a log holds every signal of the directory in memory. In the end-to-end runs, 163 MB of signals peaked at 7.6 GB ([PLT-1488](https://linear.app/metrevals/issue/PLT-1488)).
+- A stream that loses its last signals has no hole in `sequence`, so the loss is not detected ([PLT-1488](https://linear.app/metrevals/issue/PLT-1488)).
+- `signals_from_log` reads `.eval` logs only.
+- A literal `{"$numberDouble": "NaN"}` in data reads back as a number.
 
 ## Develop
 

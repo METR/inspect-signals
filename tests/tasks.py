@@ -20,12 +20,14 @@ from inspect_ai.solver import Generate, TaskState, generate, solver, system_mess
 from inspect_ai.tool import ToolCall, ToolChoice, ToolInfo, tool
 from inspect_ai.util import sandbox
 
-SYSTEM = "You are a careful calculator. " + "Always use the tools you are given rather than doing sums yourself. " * 3
-FAIL_ONCE_FOR: set[tuple[int, int]] = set()
+# Longer than 100 characters, so Inspect stores it as an attachment.
+SYSTEM = "You are a careful calculator. Always use the tools you are given rather than doing sums yourself, even when the sum is easy."
 
 
 @tool
 def add():
+    has_failed = False
+
     async def execute(x: int, y: int) -> int:
         """Add two numbers.
 
@@ -33,10 +35,12 @@ def add():
             x: first number
             y: second number
         """
+        nonlocal has_failed
         await sandbox().exec(["true"])
-        if (x, y) in FAIL_ONCE_FOR:
-            FAIL_ONCE_FOR.discard((x, y))
-            raise RuntimeError("scripted failure, first attempt only")
+        if x == 20 and not has_failed:
+            # Sample k2 fails its first call.
+            has_failed = True
+            raise RuntimeError("scripted failure, first call only")
         return x + y
 
     return execute
@@ -76,13 +80,12 @@ def scripted(
 
 
 def kitchen_task(message_limit: int) -> Task:
-    """Return the kitchen-sink task.
+    """Return the scripted task.
 
     It has a sandbox with a file written at setup, a tool that runs a command in the sandbox, a
-    sample that fails once and is retried, a sample that runs until its message limit, a NaN score,
-    a custom timeline, and two epochs with two reducers.
+    sample that fails once and is retried, a sample that makes tool calls until its message limit
+    stops it, a NaN score, a custom timeline, and two epochs with two reducers.
     """
-    FAIL_ONCE_FOR.add((20, 22))
     return Task(
         dataset=[
             Sample(id="k1", input="add 2 and 3", target="5", files={"notes.txt": "hello"}),
@@ -98,7 +101,10 @@ def kitchen_task(message_limit: int) -> Task:
 
 
 def run_kitchen(log_dir: Path, message_limit: int = 14) -> EvalLog:
-    """Run the kitchen-sink task once: six samples, one of them retried after an error."""
+    """Run the scripted task once: six samples, one of them retried after an error.
+
+    A limit of 14 messages stops sample k3 after six tool calls.
+    """
     task, model = kitchen_task(message_limit), get_model("mockllm/model", custom_outputs=scripted)
     [log] = inspect_eval(task, model=model, log_dir=str(log_dir), display="none", log_model_api=True, retry_on_error=1)
     return log
