@@ -42,7 +42,7 @@ The package needs an Inspect build with [METR/inspect_ai#60](https://github.com/
 
 ## Signals back to a log
 
-`log_from_signals(signals)` rebuilds the log of one task. `logs_from_signals(signals)` rebuilds one log for each task that has ended. A log converted to signals and back has the same JSON as the log Inspect reads.
+`log_from_signals(signals)` rebuilds the log of one task. `logs_from_signals(signals)` rebuilds one log for each task that has ended. A log converted to signals and back has the same JSON as the log Inspect reads, apart from the cases under Limits.
 
 - `logs_from_signals` raises `ValueError` for a stream with a hole in `sequence`.
 
