@@ -18,7 +18,7 @@
 ## Limits
 
 - The only exporter writes to a local directory. An exporter for the Signal Stream, retries, moving large data to storage and holding a run are [PLT-1487](https://linear.app/metrevals/issue/PLT-1487). Until then a failed write loses the signal.
-- A literal `{"$numberDouble": "NaN"}` in data reads back as a number.
+- A tool call whose arguments are exactly `{"$numberDouble": "NaN"}` reads back as a number, and the log then fails to rebuild ([PLT-1488](https://linear.app/metrevals/issue/PLT-1488)).
 
 ## Develop
 
