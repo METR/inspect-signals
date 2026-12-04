@@ -3,7 +3,7 @@ name = "signals-e2e-hawk"
 version = "0.0.1"
 description = "Test only: gets a Hawk runner's signals out of the pod, and tasks that exercise the signals hook."
 requires-python = ">=3.12"
-dependencies = ["inspect-ai>=0.3.292", "fsspec", "inspect-swe>=0.3.4"]
+dependencies = ["inspect-ai>=0.3.292", "fsspec", "inspect-swe>=0.3"]
 
 [project.entry-points.inspect_ai]
 signals_e2e_hawk = "signals_e2e_hawk._registry"
