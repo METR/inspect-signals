@@ -1,8 +1,4 @@
-"""The Inspect hook that writes signals during a run. The brief: https://docs.google.com/document/d/1H7o8T8VhAVExh0txhJzyekRH5cA-A68g3Au24qmdkWU/edit
-
-METR_SIGNALS_TO   the directory to write signals to. Setting it turns the hook on.
-METR_SIGNALS_JOB  the Hawk job the run belongs to. Every `source` then starts `/runner/<job>/` and every signal has `job`.
-"""
+"""The Inspect hook that writes signals during a run. The brief: https://docs.google.com/document/d/1H7o8T8VhAVExh0txhJzyekRH5cA-A68g3Au24qmdkWU/edit"""
 
 from __future__ import annotations
 
@@ -23,6 +19,7 @@ from inspect_ai.hooks import (
     SampleEnd,
     TaskEnd,
     TaskStart,
+    hooks,
 )
 from inspect_ai.log import Transcript, read_eval_log_async, resolve_event_calls, transcript
 
@@ -77,7 +74,7 @@ class _Run:
         subscribed = self.sample_by_uuid.get(sample_uuid)
         if subscribed is not None and subscribed.transcript is sample_transcript:
             return
-        # A message keeps its index across attempts, so a later attempt uses the sample's first `SampleEvents`.
+        # Message indexes run on across a sample's attempts, so a later attempt uses the sample's first `SampleEvents`.
         log_images = self.log_images_by_eval_id[eval_id]
         events = subscribed.events if subscribed else SampleEvents(self.signals, sample_uuid, log_images)
 
@@ -92,6 +89,7 @@ class _Run:
         self.sample_by_uuid[sample_uuid] = _Sample(events, sample_transcript, unsubscribe)
 
 
+@hooks(name="signals", description="Write Inspect's events as signals when METR_SIGNALS_TO is set.")
 class SignalHooks(Hooks):
     def __init__(self) -> None:
         self._run_by_id: dict[str, _Run] = {}
@@ -119,9 +117,6 @@ class SignalHooks(Hooks):
     @override
     async def on_run_end(self, data: RunEnd) -> None:
         run = self._run_by_id.pop(data.run_id)
-        # A sample that the end of the run cuts short never reaches `on_sample_attempt_end`.
-        for sample in run.sample_by_uuid.values():
-            sample.unsubscribe()
         if run.exporter is not None:
             run.exporter.shutdown()
         if run.failed_signal_count:

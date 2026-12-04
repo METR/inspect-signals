@@ -21,7 +21,7 @@ The package needs an Inspect build with [METR/inspect_ai#60](https://github.com/
 ## Exporters
 
 - `Exporter` follows OpenTelemetry's [`SpanExporter`](https://opentelemetry.io/docs/specs/otel/trace/sdk/#span-exporter): `export` and `shutdown`. Unlike it, `export(signals)` returns a `Failure` for each signal it did not write. `Failure.retriable` is True when writing the signal again could succeed.
-- `open_exporter(address)` returns the exporter for an address. The only address so far is a local directory, given as a path or a `file://` URL. `DirectoryExporter` appends to one JSON Lines file per exporter, one line per signal.
+- `open_exporter(address)` returns the exporter for an address. The only address so far is a directory path. `DirectoryExporter` appends to one JSON Lines file per exporter, one line per signal.
 - `read_signals(address)` returns a directory's signals, ordered by file name, then by line.
 
 ## Inspect's signals
@@ -36,7 +36,7 @@ The package needs an Inspect build with [METR/inspect_ai#60](https://github.com/
 | `sample_end` | the finished sample without its events | the sample's |
 | `task_start`, `task_end` | the eval spec and plan; the log's header | the task's |
 
-- Each conversation message of a sample is written once, across the sample's attempts. A `model` signal refers to its messages by index: its `input_refs` and `call.call_refs` are index ranges into the sample's `message` and `call_message` signals, as in an `.eval` file.
+- Each conversation message is written once: a `model` signal refers to its messages by index, and its `input_refs` and `call.call_refs` are index ranges into the sample's `message` and `call_message` signals, as in an `.eval` file.
 - `dataschema` is `urn:metr:inspect:<version>`, the Inspect version that wrote `data`. The `v1` in `type` changes only when a consumer would break.
 - Order a stream by `sequence`, not `time`. A signal carries its event's own timestamp, and Inspect sets a model event's timestamp again when the call completes.
 - A converted log's sources start `/log/<eval id>/`.
@@ -47,8 +47,8 @@ Installing the package registers an Inspect hook, `metr_signals/signals`. Set `M
 
 - The hook writes a signal when Inspect records an event and again when the event completes. A tool call's first signal is written before the tool runs. A model call has three signals: in progress, its output, and its output again with the call's timings.
 - Set `METR_SIGNALS_JOB` to the Hawk job the run belongs to. Every `source` then starts `/runner/<job>/<run>/` and every signal has `job`. Otherwise sources start `/inspect/<run>/`.
-- The hook writes every attempt at a sample, and `log_from_signals` uses the last. When a sample's sandbox setup fails, Inspect starts no attempt, and the hook writes the sample's events when the sample ends.
-- A killed run that starts again writes new streams under a new `source`. `log_from_signals` rebuilds the task's log from the signals of both runs.
+- The hook writes every attempt at a sample, and `log_from_signals` uses the last. A later attempt writes its own messages, and the indexes run on across the sample's attempts. When a sample's sandbox setup fails, Inspect starts no attempt, and the hook writes the sample's events when the sample ends.
+- A killed run that starts again writes new streams under a new `source`, and `log_from_signals` rebuilds the task's log from the signals of both runs, except a sample the kill caught between Inspect's log and its end hook (see Limits).
 - The hook logs the first failed write and the run continues. When the run ends, the hook logs how many signals were lost.
 - Signals hold what the log holds: model input and output, tool arguments and results. Protect the directory as you protect the log. Signals are written whether or not `log_samples` is on.
 - Set `INSPECT_REQUIRED_HOOKS="metr_signals/signals"` to make an eval fail at startup if the hook is missing.
@@ -67,24 +67,23 @@ Installing the package registers an Inspect hook, `metr_signals/signals`. Set `M
 
 ```
 metr-signals check <log.eval> [<log.eval> ...]
-metr-signals show <directory>
 ```
 
-- `check` converts each sample of a log to signals, to JSON lines, and back. It prints one line of JSON per log: counts, and the path of each field that differs. The paths include the keys of a log's `metadata` and `store`, and no values. It exits 1 if a log cannot be read, or a sample differs or cannot be converted. A log from before Inspect 0.3.113 (July 2025) fails, because its events have no ids.
-- `show` prints one line per signal, ordered by file name, then by line.
+`check` converts each sample of a log to signals, to JSON lines, and back. It prints one line of JSON per log: counts, and the path of each field that differs. The paths include the keys of a log's `metadata` and `store`, and no values. It exits 1 if a log cannot be read, or a sample differs or cannot be converted. A log from before Inspect 0.3.113 (July 2025) fails, because its events have no ids.
 
 ## Limits
 
 - The only exporter writes to a local directory. An exporter for the Signal Stream, retries, moving large data to storage and holding a run are [PLT-1487](https://linear.app/metrevals/issue/PLT-1487). Until then a failed write loses the signal.
 - Rebuilding a log holds every signal of the directory in memory. In the end-to-end runs, 163 MB of signals peaked at 7.6 GB ([PLT-1488](https://linear.app/metrevals/issue/PLT-1488)).
-- A stream that loses its last signals has no hole in `sequence`, so the loss is not detected ([PLT-1488](https://linear.app/metrevals/issue/PLT-1488)).
+- A stream that loses its last signals has no hole in `sequence`, so the loss is not detected ([PLT-1488](https://linear.app/metrevals/issue/PLT-1488)). A run killed between Inspect logging a sample and calling the sample's end hook loses that sample's `sample_end` this way: two of five killed runs lacked one sample.
 - An event still in progress when its attempt ends keeps the `data` of its first signal ([PLT-1488](https://linear.app/metrevals/issue/PLT-1488)).
 - Inspect calls no end hook for a sample that finishes while its task is torn down after another sample's error. Inspect's log has that sample and the signals do not ([PLT-1488](https://linear.app/metrevals/issue/PLT-1488)).
 - Under bounded transcripts, a retried sample's `error_retries` can have `attachment://` references where Inspect's log has the text ([PLT-1488](https://linear.app/metrevals/issue/PLT-1488)).
 - An event recorded from another thread while the hook is writing is not delivered to the hook, because Inspect's guard against re-entry is per transcript ([PLT-1488](https://linear.app/metrevals/issue/PLT-1488)).
 - With `log_images` off, a text result that is a data URI differs from Inspect's log ([PLT-1488](https://linear.app/metrevals/issue/PLT-1488)).
 - `signals_from_log` reads `.eval` logs only. With `log_format="json"`, the hook's `task_end` has no `reductions`, so the rebuilt log lacks them ([PLT-1488](https://linear.app/metrevals/issue/PLT-1488)).
-- A literal `{"$numberDouble": "NaN"}` in data reads back as a number.
+- NaN or an infinity in a field Inspect types as `Any`, such as a sample's or a message's `metadata`, is written as null ([PLT-1488](https://linear.app/metrevals/issue/PLT-1488)).
+- A tool call whose arguments are exactly `{"$numberDouble": "NaN"}` reads back as a number, and the log then fails to rebuild ([PLT-1488](https://linear.app/metrevals/issue/PLT-1488)).
 
 ## Develop
 

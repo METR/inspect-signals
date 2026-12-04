@@ -1,14 +1,11 @@
 import logging
-from collections import Counter
-from collections.abc import Iterator
 from pathlib import Path
 
-import inspect_ai._util._async as inspect_async
 import pytest
 from inspect_ai import Task, eval_set
 from inspect_ai import eval as inspect_eval
 from inspect_ai.dataset import Sample
-from inspect_ai.log import EvalLog, write_eval_log
+from inspect_ai.log import EvalLog, read_eval_log_sample_summaries, write_eval_log
 from inspect_ai.model import get_model
 from inspect_ai.solver import generate
 
@@ -19,26 +16,12 @@ from metr_signals.inspect.produce import name_of
 from tests import tasks
 
 
-@pytest.fixture(autouse=True)
-def no_log_read_on_event_loop() -> Iterator[None]:
-    """Fail a test in which the hook read a lazy field of the log Inspect hands it.
-
-    Such a read loads the whole file by re-entering the event loop, and Inspect then sets this flag.
-    """
-    inspect_async._initialised_nest_asyncio = False
-    yield
-    assert not inspect_async._initialised_nest_asyncio
-
-
-@pytest.fixture(autouse=True)
-def clear_settings(monkeypatch: pytest.MonkeyPatch) -> None:
-    for name in ("INSPECT_TRANSCRIPT_BOUNDED", "METR_SIGNALS_JOB"):
-        monkeypatch.delenv(name, raising=False)
-
-
 def signals_rebuild_log(directory: Path, log: EvalLog, tmp_path: Path) -> bool:
-    write_eval_log(log_from_signals(read_signals(directory)), str(tmp_path / "rebuilt.eval"))
-    return compare_logs(Path(log.location), tmp_path / "rebuilt.eval") == {}
+    rebuilt = log_from_signals(read_signals(directory))
+    write_eval_log(rebuilt, str(tmp_path / "rebuilt.eval"))
+    # `compare_logs` matches samples by id and epoch, so a sample that came back twice needs the count.
+    same_count = len(rebuilt.samples or []) == len(read_eval_log_sample_summaries(log.location))
+    return same_count and compare_logs(Path(log.location), tmp_path / "rebuilt.eval") == {}
 
 
 @pytest.mark.parametrize(
@@ -75,13 +58,12 @@ def test_a_live_runs_signals_rebuild_its_log(
         position for position, s in enumerate(stream) if position > report_positions[0] and name_of(s) == "sandbox"
     )
     assert (tool.data or {}).get("pending") and report_positions[0] < sandbox_position < report_positions[-1]
-    signals_per_event = Counter(s.originid for s in signals if s.originid)
-    assert max(signals_per_event.values()) <= 3, "a model call has three reports; no event has more signals"
 
 
-@pytest.mark.parametrize("address", ["a-file/signals", "s3://a-bucket/signals"])
+# A directory that cannot be created is logged at the first failed write and at the end of the run.
+@pytest.mark.parametrize(("address", "log_line_count"), [("a-file/signals", 2), ("s3://a-bucket/signals", 1)])
 def test_a_destination_that_cannot_be_written_leaves_the_run_as_it_was(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, address: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, address: str, log_line_count: int
 ) -> None:
     (tmp_path / "a-file").write_text("a file where the directory should be")
     monkeypatch.setenv("METR_SIGNALS_TO", address if "://" in address else str(tmp_path / address))
@@ -91,7 +73,7 @@ def test_a_destination_that_cannot_be_written_leaves_the_run_as_it_was(
 
     assert log.status == "success" and len(log.samples or []) == 6
     messages = [record.getMessage() for record in caplog.records if record.name == "metr_signals.inspect.hook"]
-    assert messages[0].startswith("signals are not being written") and len(messages) <= 2
+    assert messages[0].startswith("signals are not being written") and len(messages) == log_line_count
 
 
 def test_a_task_retried_by_eval_set(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

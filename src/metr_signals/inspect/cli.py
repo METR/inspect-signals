@@ -8,33 +8,12 @@ from pathlib import Path
 
 import click
 
-from metr_signals.exporters import read_signals
 from metr_signals.inspect.check import check_log, reason
-from metr_signals.inspect.produce import name_of
-from metr_signals.signal import Signal
-
-
-def _format_signal(signal: Signal) -> str:
-    data = signal.data or {}
-    label = str(data.get("function") or data.get("model") or data.get("name") or "")
-    status = "in progress" if data.get("pending") else ""
-    stream_kind, _, stream_id = signal.source.rpartition("/")
-    line = f"{stream_kind.rpartition('/')[2]}/{stream_id[:8]:<9} {signal.sequence[-4:]}  {name_of(signal):<22} {label[:28]:<28} {status}"
-    # A model chooses a tool's name. Escape what is not printable, so a newline or a terminal escape stays on its line.
-    return "".join(c if c.isprintable() else c.encode("unicode_escape").decode() for c in line.rstrip())
 
 
 @click.group()
 def main() -> None:
-    """Print a directory's signals, and check that logs survive conversion to signals."""
-
-
-@main.command()
-@click.argument("directory")
-def show(directory: str) -> None:
-    """Print one line per signal in DIRECTORY, ordered by file name, then by line."""
-    for signal in read_signals(directory):
-        click.echo(_format_signal(signal))
+    """Check that logs survive conversion to signals."""
 
 
 @main.command()

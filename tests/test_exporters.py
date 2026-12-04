@@ -17,18 +17,15 @@ def test_signals_read_back_in_order_and_a_truncated_line_is_skipped(tmp_path: Pa
     first, second = make_signals(producer, 3), make_signals(producer, 2)
     # A run that is killed and started again has two exporters. The second writes a later file.
     for batch in (first, second):
-        exporter = open_exporter(tmp_path.as_uri())
+        exporter = open_exporter(str(tmp_path))
         assert exporter.export(batch) == []
         exporter.shutdown()
     assert read_signals(tmp_path) == first + second
 
-    # A killed exporter leaves its last line truncated. A file whose lines end with the newline still reads.
+    # A killed exporter leaves its last line truncated.
     last_file = max(tmp_path.glob("*.jsonl"))
-    whole = last_file.read_bytes()
-    last_file.write_bytes(whole[:-5])
+    last_file.write_bytes(last_file.read_bytes()[:-5])
     assert read_signals(tmp_path) == first + second[:1]
-    last_file.write_bytes(whole.lstrip() + b"\n")
-    assert read_signals(tmp_path) == first + second
 
 
 def test_export_returns_a_failure_for_each_signal_not_written(tmp_path: Path) -> None:

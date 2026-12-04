@@ -104,9 +104,9 @@ def local_producer(run_id: str) -> Producer:
     return Producer(f"/inspect/{run_id}")
 
 
-def log_producer(eval_id: str, job: str | None = None) -> Producer:
+def log_producer(eval_id: str) -> Producer:
     """Return the producer for converting a finished log. Converting the log again gives the same sources and ids."""
-    return Producer(f"/log/{eval_id}", job)
+    return Producer(f"/log/{eval_id}")
 
 
 def sample_subject(sample_uuid: str) -> str:
@@ -170,10 +170,10 @@ class SampleEvents:
     """Convert one sample's events to signals.
 
     Inspect reports an event when it is recorded and each time it changes. `signals` returns a signal
-    for the first report and for the completion, and none for the reports in between.
+    for the first report, and for each report after the event completes.
 
-    Each conversation message becomes one `message` signal. A message keeps its index across the
-    sample's attempts.
+    Each conversation message becomes one `message` signal. A later attempt writes its own messages,
+    and the indexes run on across the sample's attempts.
     """
 
     def __init__(self, signals: InspectSignals, sample_uuid: str, log_images: bool = True) -> None:

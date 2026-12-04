@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-import datetime
 import json
 import math
 import uuid
 from collections import defaultdict
 
-from pydantic import JsonValue
+from pydantic import AwareDatetime, JsonValue
 from pydantic_core import to_jsonable_python
 
 from metr_signals._signal_model import Signal as _GeneratedSignal
@@ -71,14 +70,14 @@ class Producer:
         self,
         type: str,
         stream: str,
-        time: datetime.datetime,
+        time: AwareDatetime,
         data: dict[str, JsonValue],
         *,
         subject: str | None = None,
         dataschema: str | None = None,
         originid: str | None = None,
     ) -> Signal:
-        """Return the next signal of the stream `<source_prefix>/<stream>`. `time` needs a UTC offset."""
+        """Return the next signal of the stream `<source_prefix>/<stream>`."""
         source = f"{self.source_prefix}/{stream}"
         self._count_by_source[source] += 1
         sequence = f"{self._count_by_source[source]:010d}"
