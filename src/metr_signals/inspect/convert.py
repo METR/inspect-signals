@@ -83,9 +83,8 @@ def _validate_sequences(signals: Iterable[Signal]) -> None:
     for signal in signals:
         sequences_by_source.setdefault(signal.source, set()).add(int(signal.sequence))
     for source, seen in sequences_by_source.items():
-        missing = [n for n in range(1, max(seen) + 1) if n not in seen][:5]
-        if missing:
-            raise ValueError(f"signals {missing} never arrived for {source}")
+        if len(seen) < max(seen):
+            raise ValueError(f"{max(seen) - len(seen)} signals never arrived for {source}")
 
 
 def final_events(signals: list[Signal]) -> list[Event]:
