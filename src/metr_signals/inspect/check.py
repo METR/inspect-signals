@@ -54,7 +54,8 @@ def check_log(path: str | Path) -> LogCheck:
     signals = InspectSignals(log_producer(spec.eval_id))
     check = LogCheck(file=Path(path).name)
 
-    task_end = signals.task_end(hooks.TaskEnd(spec.eval_set_id, spec.run_id, spec.eval_id, header))
+    task_end_data = hooks.TaskEnd(eval_set_id=spec.eval_set_id, run_id=spec.run_id, eval_id=spec.eval_id, log=header)
+    task_end = signals.task_end(task_end_data)
     [rebuilt] = parsed([_through_json(task_end)], "task_end", hooks.TaskEnd)
     check.header_differing_paths = differing_paths(jsonable(header), jsonable(rebuilt.log))
 

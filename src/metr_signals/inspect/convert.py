@@ -16,8 +16,7 @@ from inspect_ai.log import (
     EventsData,
     expand_events,
     read_eval_log,
-    read_eval_log_sample,
-    read_eval_log_sample_summaries,
+    read_eval_log_samples,
 )
 
 from metr_signals.inspect.produce import CallMessage, InspectSignals, Message, SampleEvents, log_producer, name_of
@@ -52,23 +51,28 @@ def sample_signals(signals: InspectSignals, spec: EvalSpec, sample: EvalSample) 
     events = SampleEvents(signals, sample.uuid)
     for event in sample.events:
         yield from events.signals(event)
-    yield signals.sample_end(hooks.SampleEnd(spec.eval_set_id, spec.run_id, spec.eval_id, sample.uuid, sample))
+    yield signals.sample_end(
+        hooks.SampleEnd(
+            eval_set_id=spec.eval_set_id, run_id=spec.run_id, eval_id=spec.eval_id, sample_id=sample.uuid, sample=sample
+        )
+    )
 
 
-def signals_from_log(path: str | Path, job: str | None = None) -> Iterator[Signal]:
-    """Yield the signals of a finished `.eval` log: the task's start, each sample's events and end, the task's end.
-
-    `job` is the Hawk job the log belongs to, if any.
-    """
+def signals_from_log(path: str | Path) -> Iterator[Signal]:
+    """Yield the signals of a finished `.eval` log: the task's start, each sample's events and end, the task's end."""
     header = log_header(path)
     spec = header.eval
-    signals = InspectSignals(log_producer(spec.eval_id, job))
-    yield signals.task_start(hooks.TaskStart(spec.eval_set_id, spec.run_id, spec.eval_id, spec, header.plan))
-    # Read one sample at a time, in the log's order, which is the order the samples finished.
-    for summary in read_eval_log_sample_summaries(str(path)):
-        sample = read_eval_log_sample(str(path), summary.id, summary.epoch, resolve_attachments=True)
+    signals = InspectSignals(log_producer(spec.eval_id))
+    yield signals.task_start(
+        hooks.TaskStart(
+            eval_set_id=spec.eval_set_id, run_id=spec.run_id, eval_id=spec.eval_id, spec=spec, plan=header.plan
+        )
+    )
+    for sample in read_eval_log_samples(str(path), all_samples_required=False, resolve_attachments=True):
         yield from sample_signals(signals, spec, sample)
-    yield signals.task_end(hooks.TaskEnd(spec.eval_set_id, spec.run_id, spec.eval_id, header))
+    yield signals.task_end(
+        hooks.TaskEnd(eval_set_id=spec.eval_set_id, run_id=spec.run_id, eval_id=spec.eval_id, log=header)
+    )
 
 
 def parsed[T](signals: Iterable[Signal], name: str, data_type: type[T]) -> list[T]:
@@ -83,9 +87,8 @@ def _validate_sequences(signals: Iterable[Signal]) -> None:
     for signal in signals:
         sequences_by_source.setdefault(signal.source, set()).add(int(signal.sequence))
     for source, seen in sequences_by_source.items():
-        missing = [n for n in range(1, max(seen) + 1) if n not in seen][:5]
-        if missing:
-            raise ValueError(f"signals {missing} never arrived for {source}")
+        if len(seen) < max(seen):
+            raise ValueError(f"{max(seen) - len(seen)} signals never arrived for {source}")
 
 
 def final_events(signals: list[Signal]) -> list[Event]:

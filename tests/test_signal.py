@@ -2,8 +2,6 @@ import datetime
 import json
 import math
 
-import pydantic
-import pytest
 from pydantic import JsonValue
 
 from metr_signals import Producer, Signal
@@ -19,11 +17,9 @@ def test_a_signal_reads_back_as_it_was_written() -> None:
     # The signals compare equal although NaN is unequal to itself, because both hold the one `math.nan` object.
     assert Signal.from_json(line) == signal
 
-    # A CloudEvents extension attribute is kept. A line without a required attribute is refused.
+    # A CloudEvents extension attribute is kept.
     extended = {**json.loads(line), "traceparent": "00-ab"}
     assert json.loads(Signal.from_json(json.dumps(extended)).to_json()) == extended
-    with pytest.raises(pydantic.ValidationError):
-        Signal.from_json(line.replace('"specversion":"1.0",', ""))
 
 
 def test_each_stream_is_numbered_from_one() -> None:

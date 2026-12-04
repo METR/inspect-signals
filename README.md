@@ -21,7 +21,7 @@ The package needs an Inspect build with [METR/inspect_ai#60](https://github.com/
 ## Exporters
 
 - `Exporter` follows OpenTelemetry's [`SpanExporter`](https://opentelemetry.io/docs/specs/otel/trace/sdk/#span-exporter): `export` and `shutdown`. Unlike it, `export(signals)` returns a `Failure` for each signal it did not write. `Failure.retriable` is True when writing the signal again could succeed.
-- `open_exporter(address)` returns the exporter for an address. The only address so far is a local directory, given as a path or a `file://` URL. `DirectoryExporter` appends to one JSON Lines file per exporter, one line per signal.
+- `open_exporter(address)` returns the exporter for an address. The only address so far is a directory path. `DirectoryExporter` appends to one JSON Lines file per exporter, one line per signal.
 - `read_signals(address)` returns a directory's signals, ordered by file name, then by line.
 
 ## Inspect's signals
@@ -35,7 +35,7 @@ The package needs an Inspect build with [METR/inspect_ai#60](https://github.com/
 | `sample_end` | the finished sample without its events | the sample's |
 | `task_start`, `task_end` | the eval spec and plan; the log's header | the task's |
 
-- Each conversation message of a sample is written once. A `model` signal refers to its messages by index: its `input_refs` and `call.call_refs` are index ranges into the sample's `message` and `call_message` signals, as in an `.eval` file.
+- Each conversation message is written once: a `model` signal refers to its messages by index, and its `input_refs` and `call.call_refs` are index ranges into the sample's `message` and `call_message` signals, as in an `.eval` file.
 - `dataschema` is `urn:metr:inspect:<version>`, the Inspect version that wrote `data`. The `v1` in `type` changes only when a consumer would break.
 - Order a stream by `sequence`, not `time`. A signal carries its event's own timestamp, and Inspect sets a model event's timestamp again when the call completes.
 - A converted log's sources start `/log/<eval id>/`.
@@ -52,11 +52,9 @@ The package needs an Inspect build with [METR/inspect_ai#60](https://github.com/
 
 ```
 metr-signals check <log.eval> [<log.eval> ...]
-metr-signals show <directory>
 ```
 
-- `check` converts each sample of a log to signals, to JSON lines, and back. It prints one line of JSON per log: counts, and the path of each field that differs. The paths include the keys of a log's `metadata` and `store`, and no values. It exits 1 if a log cannot be read, or a sample differs or cannot be converted. A log from before Inspect 0.3.113 (July 2025) fails, because its events have no ids.
-- `show` prints one line per signal, ordered by file name, then by line.
+`check` converts each sample of a log to signals, to JSON lines, and back. It prints one line of JSON per log: counts, and the path of each field that differs. The paths include the keys of a log's `metadata` and `store`, and no values. It exits 1 if a log cannot be read, or a sample differs or cannot be converted. A log from before Inspect 0.3.113 (July 2025) fails, because its events have no ids.
 
 ## Limits
 
@@ -64,7 +62,8 @@ metr-signals show <directory>
 - Rebuilding a log holds every signal of the directory in memory. In the end-to-end runs, 163 MB of signals peaked at 7.6 GB ([PLT-1488](https://linear.app/metrevals/issue/PLT-1488)).
 - A stream that loses its last signals has no hole in `sequence`, so the loss is not detected ([PLT-1488](https://linear.app/metrevals/issue/PLT-1488)).
 - `signals_from_log` reads `.eval` logs only.
-- A literal `{"$numberDouble": "NaN"}` in data reads back as a number.
+- NaN or an infinity in a field Inspect types as `Any`, such as a sample's or a message's `metadata`, is written as null ([PLT-1488](https://linear.app/metrevals/issue/PLT-1488)).
+- A tool call whose arguments are exactly `{"$numberDouble": "NaN"}` reads back as a number, and the log then fails to rebuild ([PLT-1488](https://linear.app/metrevals/issue/PLT-1488)).
 
 ## Develop
 
