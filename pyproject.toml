@@ -33,7 +33,6 @@ use-union-operator = true
 use-standard-collections = true
 enable-faux-immutability = true
 enum-field-as-literal = "all"
-untyped-value-type = "pydantic.JsonValue"
 disable-timestamp = true
 formatters = ["ruff-format", "ruff-check"]
 
