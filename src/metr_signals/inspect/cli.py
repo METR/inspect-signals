@@ -4,24 +4,23 @@ from __future__ import annotations
 
 import json
 import sys
-import time
 from pathlib import Path
 
 import click
 
 from metr_signals.exporters import read_signals
-from metr_signals.inspect.check import CONVERSION_ERRORS, check_log, passed, reason
+from metr_signals.inspect.check import check_log, reason
 from metr_signals.inspect.produce import name_of
 from metr_signals.signal import Signal
 
 
-def _line(signal: Signal) -> str:
+def _format_signal(signal: Signal) -> str:
     data = signal.data or {}
     # Collapse whitespace and escape what the terminal cannot encode, so each signal prints on one line.
-    about = " ".join(str(data.get("function") or data.get("model") or data.get("name") or "").split())
-    progress = "in progress" if data.get("pending") else ""
+    label = " ".join(str(data.get("function") or data.get("model") or data.get("name") or "").split())
+    status = "in progress" if data.get("pending") else ""
     stream_kind, _, stream_id = signal.source.rpartition("/")
-    line = f"{stream_kind.rpartition('/')[2]}/{stream_id[:8]:<9} {signal.sequence[-4:]}  {name_of(signal):<22} {about[:28]:<28} {progress}"
+    line = f"{stream_kind.rpartition('/')[2]}/{stream_id[:8]:<9} {signal.sequence[-4:]}  {name_of(signal):<22} {label[:28]:<28} {status}"
     return line.rstrip().encode(errors="backslashreplace").decode()
 
 
@@ -32,25 +31,14 @@ def main() -> None:
 
 @main.command()
 @click.argument("directory")
-@click.option("--follow", is_flag=True, help="Keep printing signals as they are written.")
-def show(directory: str, follow: bool) -> None:
+def show(directory: str) -> None:
     """Print one line per signal in DIRECTORY, ordered by file name, then by line."""
-    # Track ids, not a count: a line appended to an earlier file is read before lines already printed.
-    shown_ids: set[str] = set()
-    while True:
-        try:
-            signals = read_signals(directory)
-        except FileNotFoundError as error:
-            if not follow:
-                raise click.ClickException(str(error)) from error
-            signals = []  # the run has not created the directory yet
-        for signal in signals:
-            if signal.id not in shown_ids:
-                shown_ids.add(signal.id)
-                click.echo(_line(signal))
-        if not follow:
-            return
-        time.sleep(0.2)
+    try:
+        signals = read_signals(directory)
+    except FileNotFoundError as error:
+        raise click.ClickException(str(error)) from error
+    for signal in signals:
+        click.echo(_format_signal(signal))
 
 
 @main.command()
@@ -64,10 +52,10 @@ def check(logs: tuple[str, ...]) -> None:
     for path in logs:
         try:
             report = check_log(path)
-        except (*CONVERSION_ERRORS, OSError) as error:
+        except (ValueError, OSError) as error:
             click.echo(json.dumps({"file": Path(path).name, "error": reason(error)}))
             all_passed = False
             continue
-        click.echo(json.dumps(report))
-        all_passed = all_passed and passed(report)
+        click.echo(report.model_dump_json())
+        all_passed = all_passed and report.passed
     sys.exit(0 if all_passed else 1)
