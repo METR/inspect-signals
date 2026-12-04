@@ -8,6 +8,7 @@ from inspect_ai.dataset import Sample
 from inspect_ai.scorer import includes
 from inspect_ai.solver import Generate, Solver, TaskState, solver
 from inspect_ai.tool import bash
+from inspect_swe import claude_code
 
 # Sample ids that have raised once in this process. A retry by Inspect, of the sample or of the
 # task, happens in the same runner process, so the second attempt goes through.
@@ -48,4 +49,25 @@ def sandbox_tools(sample_count: int = 8, fail_first: bool = False) -> Task:
         scorer=includes(),
         sandbox="docker",
         message_limit=20,
+    )
+
+
+@task
+def claude_code_shell(sample_count: int = 2) -> Task:
+    """Claude Code, through Inspect's sandbox bridge, runs a shell command and reports part of its output."""
+    return Task(
+        dataset=[
+            Sample(
+                id=f"hash-{i + 1}",
+                input=(
+                    f"Create a file /tmp/note-{i + 1}.txt containing exactly the text 'signals' (no newline), compute "
+                    "its SHA-256 with a shell command, and reply with the first 8 hex characters of the hash."
+                ),
+                target="c1d2c1df",
+            )
+            for i in range(sample_count)
+        ],
+        solver=claude_code(),
+        scorer=includes(),
+        sandbox="docker",
     )
