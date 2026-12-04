@@ -16,7 +16,8 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = ["src/metr_signals"]
 
-# The Inspect build Hawk pins (hawk/pyproject.toml), so the tests run on what a runner runs.
+# The Inspect build Hawk pins (hawk/pyproject.toml). The library uses a few private Inspect
+# functions, so its tests must run on the build the runner uses.
 [tool.uv.sources]
 inspect-ai = { url = "https://github.com/METR/inspect_ai/releases/download/hawk-wheels/20261127155317-89dafbcb6af4/inspect_ai-0.3.293.dev19%2Bg89dafbcb6-py3-none-any.whl" }
 
@@ -31,7 +32,6 @@ field-constraints = true
 use-union-operator = true
 use-standard-collections = true
 enable-faux-immutability = true
-use-default = true
 enum-field-as-literal = "all"
 untyped-value-type = "pydantic.JsonValue"
 disable-timestamp = true
@@ -41,7 +41,17 @@ formatters = ["ruff-format", "ruff-check"]
 line-length = 120
 
 [tool.basedpyright]
-typeCheckingMode = "standard"
+ignore = ["src/metr_signals/_signal_model.py"]
+reportAny = false
+reportExplicitAny = false
+reportUnusedCallResult = false
+
+[[tool.basedpyright.executionEnvironments]]
+root = "tests"
+extraPaths = ["."]
+reportUnknownVariableType = false
+reportUnusedParameter = false
+reportPrivateUsage = false
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
