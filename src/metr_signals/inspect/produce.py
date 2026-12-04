@@ -135,7 +135,7 @@ class SampleEvents:
         self._messages: MessagePoolIndex = MessagePoolIndex()
         self._calls: CallPoolIndex = CallPoolIndex()
 
-    def _condensed(self, event: ModelEvent, out: list[Signal]) -> ModelEvent:
+    def _condense(self, event: ModelEvent, out: list[Signal]) -> ModelEvent:
         """Return the model event with its messages replaced by indexes. Append a signal to `out` for each new message."""
 
         def add(name: str, data: Message | CallMessage) -> int:
@@ -157,7 +157,7 @@ class SampleEvents:
         """Return the signals for an event: its new messages, then the event."""
         out: list[Signal] = []
         if isinstance(event, ModelEvent):
-            event = self._condensed(event, out)
+            event = self._condense(event, out)
         if event.uuid is None:
             raise ValueError("an event has no uuid: the log was written before Inspect 0.3.113")
         data = jsonable(event)
