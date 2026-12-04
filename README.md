@@ -55,7 +55,7 @@ Installing the package registers an Inspect hook, `metr_signals/signals`. Set `M
 
 ## Signals back to a log
 
-`log_from_signals(signals)` rebuilds the log of one task. `logs_from_signals(signals)` rebuilds one log for each task that has ended. A log converted to signals and back has the same JSON as the log Inspect reads.
+`log_from_signals(signals)` rebuilds the log of one task. `logs_from_signals(signals)` rebuilds one log for each task that has ended. A log converted to signals and back has the same JSON as the log Inspect reads, apart from the cases under Limits.
 
 - An event keeps the position of its first signal and the `data` of its last.
 - A sample's events come from its last attempt. When `eval_set()` runs a task again, the task's samples are, for each sample id and epoch, the sample that ended last.
