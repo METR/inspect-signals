@@ -12,7 +12,7 @@
 ## Exporters
 
 - `Exporter` follows OpenTelemetry's [`SpanExporter`](https://opentelemetry.io/docs/specs/otel/trace/sdk/#span-exporter): `export` and `shutdown`. Unlike it, `export(signals)` returns a `Failure` for each signal it did not write. `Failure.retriable` is True when writing the signal again could succeed.
-- `open_exporter(address)` returns the exporter for an address. The only address so far is a local directory, given as a path or a `file://` URL. `DirectoryExporter` appends to one JSON Lines file per exporter, one line per signal.
+- `open_exporter(address)` returns the exporter for an address. The only address so far is a directory path. `DirectoryExporter` appends to one JSON Lines file per exporter, one line per signal.
 - `read_signals(address)` returns a directory's signals, ordered by file name, then by line.
 
 ## Limits
