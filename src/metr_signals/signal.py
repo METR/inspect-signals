@@ -11,14 +11,14 @@ from collections import defaultdict
 from pydantic import JsonValue
 from pydantic_core import to_jsonable_python
 
-from metr_signals import _signal_model
+from metr_signals._signal_model import Signal as _GeneratedSignal
 
 _DEFAULT_COMPARTMENT = "default"
 _NUMBER_DOUBLE = "$numberDouble"
 _NON_FINITE = {"NaN": math.nan, "Infinity": math.inf, "-Infinity": -math.inf}
 
 
-class Signal(_signal_model.Signal):
+class Signal(_GeneratedSignal):
     """A signal. `signal.openapi.yaml` defines its attributes; this class adds the JSON encoding."""
 
     def to_json(self) -> str:
@@ -75,8 +75,8 @@ class Producer:
     """
 
     def __init__(self, source_prefix: str, job: str | None = None) -> None:
-        self.source_prefix = source_prefix
-        self.job = job
+        self.source_prefix: str = source_prefix
+        self.job: str | None = job
         self._count_by_source: defaultdict[str, int] = defaultdict(int)
 
     def signal(

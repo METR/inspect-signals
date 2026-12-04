@@ -47,7 +47,17 @@ formatters = ["ruff-format", "ruff-check"]
 line-length = 120
 
 [tool.basedpyright]
-typeCheckingMode = "standard"
+ignore = ["src/metr_signals/_signal_model.py"]
+reportAny = false
+reportExplicitAny = false
+reportUnusedCallResult = false
+
+[[tool.basedpyright.executionEnvironments]]
+root = "tests"
+extraPaths = ["."]
+reportUnknownVariableType = false
+reportUnusedParameter = false
+reportPrivateUsage = false
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

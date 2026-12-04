@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections import Counter
 from pathlib import Path
-from typing import TypedDict
 
 import pydantic
 from inspect_ai.log import read_eval_log_sample, read_eval_log_sample_summaries
@@ -15,20 +14,22 @@ from metr_signals.inspect.produce import InspectSignals, TaskEnd, jsonable, log_
 from metr_signals.signal import Signal
 
 
-class LogCheck(TypedDict):
+class LogCheck(pydantic.BaseModel):
+    """What differs after one log is converted to signals and back: counts and field paths."""
+
     file: str
-    samples: int
-    differing_samples: int
-    failed_samples: int
-    signals: int
-    header_differing_paths: dict[str, int]
-    differing_paths: dict[str, int]
-    errors: dict[str, int]
+    samples: int = 0
+    differing_samples: int = 0
+    failed_samples: int = 0
+    signals: int = 0
+    header_differing_paths: Counter[str] = pydantic.Field(default_factory=Counter[str])
+    differing_paths: Counter[str] = pydantic.Field(default_factory=Counter[str])
+    errors: Counter[str] = pydantic.Field(default_factory=Counter[str])
 
-
-def passed(check: LogCheck) -> bool:
-    """Return True if the header and every sample came back the same."""
-    return not (check["differing_samples"] or check["failed_samples"] or check["header_differing_paths"])
+    @property
+    def passed(self) -> bool:
+        """True if the header and every sample came back the same."""
+        return not (self.differing_samples or self.failed_samples or self.header_differing_paths)
 
 
 def reason(error: BaseException) -> str:
@@ -45,41 +46,28 @@ def _through_json(signal: Signal) -> Signal:
 def check_log(path: str | Path) -> LogCheck:
     """Convert an `.eval` log to signals and back, one sample at a time, and return what differs.
 
-    The result holds counts and field paths. Raise `ValueError` for any other log format.
+    Raise `ValueError` for any other log format.
     """
     header = log_header(path)
     spec = header.eval
     signals = InspectSignals(log_producer(spec.eval_id), spec.run_id, spec.eval_set_id)
-    counts: Counter[str] = Counter()
-    differing: Counter[str] = Counter()
-    errors: Counter[str] = Counter()
+    check = LogCheck(file=Path(path).name)
 
     task_end = _through_json(signals.task_end(header))
     rebuilt_header = TaskEnd.model_validate(decoded_data(task_end)).log
-    header_paths = differing_paths(jsonable(header), jsonable(rebuilt_header))
+    check.header_differing_paths = differing_paths(jsonable(header), jsonable(rebuilt_header))
 
     for summary in read_eval_log_sample_summaries(str(path)):
-        counts["samples"] += 1
+        check.samples += 1
         try:
             sample = read_eval_log_sample(str(path), summary.id, summary.epoch, resolve_attachments=True)
             stream = [_through_json(signal) for signal in sample_signals(signals, spec.eval_id, sample)]
             paths = differing_paths(jsonable(sample), jsonable(sample_from_signals(stream)))
         except ValueError as error:  # includes pydantic's `ValidationError`
-            counts["failed"] += 1
-            errors[reason(error)] += 1
+            check.failed_samples += 1
+            check.errors[reason(error)] += 1
             continue
-        counts["signals"] += len(stream)
-        if paths:
-            counts["differing"] += 1
-            differing.update(paths)
-
-    return LogCheck(
-        file=Path(path).name,
-        samples=counts["samples"],
-        differing_samples=counts["differing"],
-        failed_samples=counts["failed"],
-        signals=counts["signals"],
-        header_differing_paths=dict(header_paths),
-        differing_paths=dict(differing),
-        errors=dict(errors),
-    )
+        check.signals += len(stream)
+        check.differing_samples += bool(paths)
+        check.differing_paths.update(paths)
+    return check

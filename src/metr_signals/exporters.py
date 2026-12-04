@@ -20,7 +20,7 @@ logger = logging.getLogger(__name__)
 
 @dataclasses.dataclass(frozen=True)
 class Failure:
-    """A signal that was not written. `retriable` is True when sending it again could succeed."""
+    """A signal that was not written. `retriable` is True when writing it again could succeed."""
 
     signal: Signal
     retriable: bool
@@ -44,17 +44,17 @@ class DirectoryExporter:
     """
 
     def __init__(self, directory: str | Path) -> None:
-        self.directory = Path(directory)
+        self.directory: Path = Path(directory)
         self._file: io.TextIOWrapper | None = None
 
     def export(self, signals: Sequence[Signal]) -> list[Failure]:
         failures: list[Failure] = []
         lines: list[str] = []
-        sent: list[Signal] = []
+        encoded: list[Signal] = []
         for signal in signals:
             try:
                 lines.append(signal.to_json() + "\n")
-                sent.append(signal)
+                encoded.append(signal)
             except ValueError as error:
                 failures.append(Failure(signal, False, f"not JSON: {error}"))
         try:
@@ -62,7 +62,7 @@ class DirectoryExporter:
             file.write("".join(lines))
             file.flush()
         except OSError as error:
-            failures += [Failure(signal, True, str(error)) for signal in sent]
+            failures += [Failure(signal, True, str(error)) for signal in encoded]
         return failures
 
     def _open(self) -> io.TextIOWrapper:

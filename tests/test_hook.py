@@ -25,10 +25,9 @@ from tests import tasks
 
 @pytest.fixture(autouse=True)
 def no_log_read_on_event_loop() -> Iterator[None]:
-    """Fail a test in which the hook made Inspect read a log on the running event loop.
+    """Fail a test in which the hook read a lazy field of the log Inspect hands it.
 
-    Reading some fields of the log that Inspect hands a hook loads the whole file by re-entering
-    the event loop, which can crash the run. Inspect sets this flag when that happens.
+    Such a read loads the whole file by re-entering the event loop, and Inspect then sets this flag.
     """
     inspect_async._initialised_nest_asyncio = False
     yield
@@ -42,7 +41,6 @@ def clear_settings(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def signals_rebuild_log(directory: Path, log: EvalLog, tmp_path: Path) -> bool:
-    """Return True if the signals in `directory` rebuild `log`."""
     write_eval_log(log_from_signals(read_signals(directory)), str(tmp_path / "rebuilt.eval"))
     return compare_logs(Path(log.location), tmp_path / "rebuilt.eval") == {}
 
@@ -105,8 +103,8 @@ def test_a_task_retried_by_eval_set(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     monkeypatch.setenv("METR_SIGNALS_TO", str(live))
     task, model = tasks.kitchen_task(14), get_model("mockllm/model", custom_outputs=tasks.scripted)
 
-    # Sample k2 fails on the first attempt at the task, which fails the task. `eval_set()` retries the
-    # task under a new eval id and runs the unfinished samples again.
+    # Sample k2 fails, which fails the task. `eval_set()` runs the task again under a new eval id,
+    # with the samples that did not finish.
     success, logs = eval_set(
         task, model=model, log_dir=log_dir, display="none", retry_on_error=0, retry_wait=0.1, max_samples=1
     )

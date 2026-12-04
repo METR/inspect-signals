@@ -9,7 +9,7 @@ from pathlib import Path
 import click
 
 from metr_signals.exporters import read_signals
-from metr_signals.inspect.check import check_log, passed, reason
+from metr_signals.inspect.check import check_log, reason
 from metr_signals.inspect.produce import name_of
 from metr_signals.signal import Signal
 
@@ -56,6 +56,6 @@ def check(logs: tuple[str, ...]) -> None:
             click.echo(json.dumps({"file": Path(path).name, "error": reason(error)}))
             all_passed = False
             continue
-        click.echo(json.dumps(report))
-        all_passed = all_passed and passed(report)
+        click.echo(report.model_dump_json())
+        all_passed = all_passed and report.passed
     sys.exit(0 if all_passed else 1)

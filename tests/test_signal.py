@@ -24,14 +24,10 @@ def test_a_signal_reads_back_as_it_was_written() -> None:
     assert decoded == {key: value for key, value in data.items() if key != "score"}
 
     # A CloudEvents extension attribute is kept. A line without a required attribute is refused.
-    attributes = json.loads(line)
-    assert json.loads(Signal.from_json(json.dumps({**attributes, "traceparent": "00-ab"})).to_json()) == {
-        **attributes,
-        "traceparent": "00-ab",
-    }
-    del attributes["specversion"]
+    extended = {**json.loads(line), "traceparent": "00-ab"}
+    assert json.loads(Signal.from_json(json.dumps(extended)).to_json()) == extended
     with pytest.raises(pydantic.ValidationError):
-        Signal.from_json(json.dumps(attributes))
+        Signal.from_json(line.replace('"specversion":"1.0",', ""))
 
 
 def test_each_stream_is_numbered_from_one() -> None:

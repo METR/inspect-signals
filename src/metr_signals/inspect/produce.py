@@ -7,7 +7,7 @@ import datetime
 import hashlib
 import json
 import re
-from typing import ClassVar, NamedTuple, overload
+from typing import ClassVar, overload
 
 import inspect_ai
 import pydantic
@@ -228,45 +228,31 @@ class InspectSignals:
         return self.signal(data.name, sample_subject(sample_uuid), time, data.to_json_values())
 
 
-class _HeldReport(NamedTuple):
-    event: Event
-    data: dict[str, JsonValue]
-
-
 class SampleEvents:
     """Convert one sample's events to signals.
 
     Inspect reports an event when it is recorded and each time it changes. `signals` returns a signal
-    for the first report and for the completion. It holds the reports in between, and `unfinished`
-    returns the last held report of each event that never completed.
+    for the first report and for the completion, and none for the reports in between.
 
     Each conversation message becomes one `message` signal. A message keeps its index across the
-    sample's attempts. Call `new_attempt` when an attempt starts.
+    sample's attempts.
     """
 
     def __init__(self, signals: InspectSignals, sample_uuid: str, log_images: bool = True) -> None:
-        self._signals = signals
-        self._subject = sample_subject(sample_uuid)
-        self._log_images = log_images
-        self._messages = MessagePoolIndex()
-        self._calls = CallPoolIndex()
+        self._signals: InspectSignals = signals
+        self._subject: str = sample_subject(sample_uuid)
+        self._log_images: bool = log_images
+        self._messages: MessagePoolIndex = MessagePoolIndex()
+        self._calls: CallPoolIndex = CallPoolIndex()
         self._written_digest_by_event_uuid: dict[str, bytes] = {}
-        self._held_by_event_uuid: dict[str, _HeldReport] = {}
-
-    def new_attempt(self) -> None:
-        self._written_digest_by_event_uuid, self._held_by_event_uuid = {}, {}
 
     def _json(self, data: dict[str, JsonValue]) -> dict[str, JsonValue]:
         return data if self._log_images else {key: without_images(value) for key, value in data.items()}
 
-    def _event_signal(self, event: Event, data: dict[str, JsonValue]) -> Signal:
-        # `originid` is Inspect's id for the event. Two reports of one event share it, and a consumer keeps the later.
-        return self._signals.signal(event.event, self._subject, event.timestamp, data, originid=event.uuid)
-
     def _condensed(self, event: ModelEvent, out: list[Signal]) -> ModelEvent:
         """Return the model event with its messages replaced by indexes. Append a signal to `out` for each new message."""
 
-        def send(data: Message | CallMessage) -> int:
+        def add(data: Message | CallMessage) -> int:
             values = self._json(data.to_json_values())
             out.append(self._signals.signal(data.name, self._subject, event.timestamp, values))
             return data.index
@@ -277,8 +263,8 @@ class SampleEvents:
             calls=self._calls,
             walk_message=lambda message: message,
             walk_call_message=lambda message: message,
-            add_message=lambda _hash, message: send(Message(index=self._messages.size, message=message)),
-            add_call=lambda _hash, message: send(CallMessage(index=self._calls.size, message=message)),
+            add_message=lambda _hash, message: add(Message(index=self._messages.size, message=message)),
+            add_call=lambda _hash, message: add(CallMessage(index=self._calls.size, message=message)),
         )
 
     def signals(self, event: Event) -> list[Signal]:
@@ -292,17 +278,8 @@ class SampleEvents:
         digest = hashlib.blake2b(json.dumps(data, sort_keys=True).encode(), digest_size=16).digest()
         same_as_last_written = self._written_digest_by_event_uuid.get(event.uuid) == digest
         report_in_between = bool(event.pending) and event.uuid in self._written_digest_by_event_uuid
-        if same_as_last_written:
-            self._held_by_event_uuid.pop(event.uuid, None)
-        elif report_in_between:
-            self._held_by_event_uuid[event.uuid] = _HeldReport(event, data)
-        else:
-            self._held_by_event_uuid.pop(event.uuid, None)
+        if not (same_as_last_written or report_in_between):
             self._written_digest_by_event_uuid[event.uuid] = digest
-            out.append(self._event_signal(event, data))
+            # `originid` is Inspect's id for the event. Two reports of one event share it, and a consumer keeps the later.
+            out.append(self._signals.signal(event.event, self._subject, event.timestamp, data, originid=event.uuid))
         return out
-
-    def unfinished(self) -> list[Signal]:
-        """Return the last held report of each event that never completed. Call it when an attempt ends."""
-        held, self._held_by_event_uuid = self._held_by_event_uuid, {}
-        return [self._event_signal(report.event, report.data) for report in held.values()]
