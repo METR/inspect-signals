@@ -10,26 +10,29 @@ components:
       description: A CloudEvents 1.0 event with METR's attributes.
       type: object
       required: [specversion, id, source, sequence, type, time, compartment]
+      additionalProperties: true
       properties:
         specversion:
           type: string
           enum: ["1.0"]
-          default: "1.0"
         id:
           type: string
+          format: uuid
           description: This signal, unique everywhere.
         source:
           type: string
           description: The stream it was sent on.
         sequence:
           type: string
-          pattern: '^\d{10}$'
+          pattern: '^[0-9]{10}$'
           description: Its number in that stream. Ten digits, because CloudEvents compares it as text.
         type:
           type: string
+          pattern: '^org\.metr\.[a-z0-9_]+\.[a-z0-9_]+\.v[0-9]+$'
           description: The format of data, and its version.
         time:
           type: string
+          format: date-time
           description: When it happened, as an RFC 3339 timestamp.
         compartment:
           type: string
