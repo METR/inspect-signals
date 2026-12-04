@@ -6,8 +6,8 @@ from pathlib import Path
 from inspect_ai.log import read_eval_log, write_eval_log
 
 
-def test_check_fails_a_log_that_differs_or_cannot_be_converted(kitchen_log: Path, tmp_path: Path) -> None:
-    log, literal_log, old_log = read_eval_log(str(kitchen_log)), tmp_path / "literal.eval", tmp_path / "old.eval"
+def test_check_fails_a_log_that_differs_or_cannot_be_converted(scripted_log: Path, tmp_path: Path) -> None:
+    log, literal_log, old_log = read_eval_log(str(scripted_log)), tmp_path / "literal.eval", tmp_path / "old.eval"
     samples = log.samples or []
     # A literal that reads back as a number: the README's limit.
     samples[0].metadata = {"x": {"$numberDouble": "NaN"}}
@@ -18,7 +18,7 @@ def test_check_fails_a_log_that_differs_or_cannot_be_converted(kitchen_log: Path
         for event in sample.events:
             event.uuid = None
     write_eval_log(log, str(old_log))
-    check = [str(Path(sys.executable).parent / "metr-signals"), "check", str(kitchen_log)]
+    check = [str(Path(sys.executable).parent / "metr-signals"), "check", str(scripted_log)]
 
     assert subprocess.run(check, capture_output=True, check=False).returncode == 0
     all_three = subprocess.run([*check, str(literal_log), str(old_log)], capture_output=True, text=True, check=False)
