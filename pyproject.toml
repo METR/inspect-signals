@@ -1,7 +1,7 @@
 [project]
 name = "metr-signals"
 version = "0.0.1"
-description = "Signals (CloudEvents 1.0), where they go, and Inspect as a producer of them."
+description = "CloudEvents signals, exporters for them, and an Inspect hook that produces them."
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = ["inspect-ai>=0.3.292", "pydantic>=2.9"]
@@ -44,13 +44,6 @@ ignore = ["src/metr_signals/_signal_model.py"]
 reportAny = false
 reportExplicitAny = false
 reportUnusedCallResult = false
-
-[[tool.basedpyright.executionEnvironments]]
-root = "tests"
-extraPaths = ["."]
-reportUnknownVariableType = false
-reportUnusedParameter = false
-reportPrivateUsage = false
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

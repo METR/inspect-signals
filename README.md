@@ -11,7 +11,7 @@
 
 ## Limits
 
-- A literal `{"$numberDouble": "NaN"}` in data reads back as a number.
+- A tool call whose arguments are exactly `{"$numberDouble": "NaN"}` reads back as a number, and the log then fails to rebuild ([PLT-1488](https://linear.app/metrevals/issue/PLT-1488)).
 
 ## Develop
 
