@@ -67,9 +67,9 @@ def name_of(signal: Signal) -> str:
     return signal.type.removeprefix(TYPE_PREFIX).removesuffix(TYPE_VERSION)
 
 
-def log_producer(eval_id: str, job: str | None = None) -> Producer:
+def log_producer(eval_id: str) -> Producer:
     """Return the producer for converting a finished log. Converting the log again gives the same sources and ids."""
-    return Producer(f"/log/{eval_id}", job)
+    return Producer(f"/log/{eval_id}")
 
 
 def sample_subject(sample_uuid: str) -> str:
