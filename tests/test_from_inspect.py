@@ -1,5 +1,6 @@
 from pathlib import Path
 
+import pydantic
 from inspect_ai import Task
 from inspect_ai import eval as inspect_eval
 from inspect_ai.dataset import Sample
@@ -26,7 +27,8 @@ def test_a_log_as_signals_sends_each_message_once(tmp_path: Path) -> None:
     assert {signal.job for signal in signals} == {"job-1"}
     # Two model calls share a conversation of four messages. Each message is one signal, and each
     # model signal refers to its messages by index range.
-    messages = [Message.model_validate(signal.data) for signal in signals if name_of(signal) == Message.name]
+    as_message = pydantic.TypeAdapter(Message).validate_python
+    messages = [as_message(signal.data) for signal in signals if name_of(signal) == "message"]
     assert [(m.index, m.message.role) for m in messages] == [(0, "system"), (1, "user"), (2, "assistant"), (3, "user")]
     models = [ModelEvent.model_validate(signal.data) for signal in signals if name_of(signal) == "model"]
     assert [(m.input, m.input_refs) for m in models] == [([], [(0, 2)]), ([], [(0, 4)])]

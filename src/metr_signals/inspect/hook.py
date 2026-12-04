@@ -10,7 +10,7 @@ import dataclasses
 import datetime
 import logging
 import os
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import override
 
 from inspect_ai.event import Event
@@ -81,15 +81,15 @@ class _Run:
         log_images = self.log_images_by_eval_id[eval_id]
         events = subscribed.events if subscribed else SampleEvents(self.signals, sample_uuid, log_images)
 
-        def on_event(event: Event) -> None:
-            # After the first report of a model call, Inspect replaces the call's long strings with
-            # references to attachments on the transcript.
-            [resolved] = resolve_event_calls([event], sample_transcript.attachments)
+        def on_event(event: Event, attachments: Mapping[str, str]) -> None:
+            # Inspect hands over a model call as it stores it: each long string is a reference into `attachments`.
+            [resolved] = resolve_event_calls([event], attachments)
             self.export(events.signals(resolved))
 
         for event in sample_transcript.events:
-            on_event(event)
-        self.sample_by_uuid[sample_uuid] = _Sample(events, sample_transcript, sample_transcript.subscribe(on_event))
+            on_event(event, sample_transcript.attachments)
+        unsubscribe = sample_transcript.subscribe_store(on_event)
+        self.sample_by_uuid[sample_uuid] = _Sample(events, sample_transcript, unsubscribe)
 
 
 class SignalHooks(Hooks):
@@ -114,7 +114,7 @@ class SignalHooks(Hooks):
         except NotImplementedError as error:
             logger.error("signals are not being written: %s", error)
             exporter = None
-        self._run_by_id[data.run_id] = _Run(InspectSignals(producer, data.run_id, data.eval_set_id), exporter)
+        self._run_by_id[data.run_id] = _Run(InspectSignals(producer), exporter)
 
     @override
     async def on_run_end(self, data: RunEnd) -> None:
@@ -131,7 +131,7 @@ class SignalHooks(Hooks):
     async def on_task_start(self, data: TaskStart) -> None:
         run = self._run_by_id[data.run_id]
         run.log_images_by_eval_id[data.spec.eval_id] = data.spec.config.log_images is not False
-        run.export([run.signals.task_start(data.spec, data.plan)])
+        run.export([run.signals.task_start(data)])
 
     @override
     async def on_task_end(self, data: TaskEnd) -> None:
@@ -139,12 +139,12 @@ class SignalHooks(Hooks):
         # Read the header from the log file. After `eval()`, `data.log.reductions` is a lazy list,
         # and reading it loads every sample on this event loop without awaiting.
         header = await read_eval_log_async(data.log.location, header_only=True)
-        run.export([run.signals.task_end(header)])
+        run.export([run.signals.task_end(dataclasses.replace(data, log=header))])
 
     @override
     async def on_sample_attempt_start(self, data: SampleAttemptStart) -> None:
         run = self._run_by_id[data.run_id]
-        run.export([run.signals.sample_attempt_start(data.eval_id, data.sample_id, data.attempt, _now())])
+        run.export([run.signals.sample_attempt_start(data, _now())])
         # By now Inspect has recorded the init span, `sample_init` and the sandbox setup.
         run.subscribe(data.eval_id, data.sample_id)
 
@@ -152,10 +152,7 @@ class SignalHooks(Hooks):
     async def on_sample_attempt_end(self, data: SampleAttemptEnd) -> None:
         run = self._run_by_id[data.run_id]
         run.sample_by_uuid[data.sample_id].unsubscribe()
-        attempt_end = run.signals.sample_attempt_end(
-            data.eval_id, data.sample_id, data.attempt, data.will_retry, data.error, _now()
-        )
-        run.export([attempt_end])
+        run.export([run.signals.sample_attempt_end(data, _now())])
 
     @override
     async def on_sample_end(self, data: SampleEnd) -> None:
@@ -163,9 +160,9 @@ class SignalHooks(Hooks):
         # Inspect calls no attempt hook for a sample whose sandbox setup fails. Export its transcript's events here.
         run.subscribe(data.eval_id, data.sample_id)
         run.sample_by_uuid.pop(data.sample_id).unsubscribe()
-        sample = data.sample
-        if sample.timelines is None and transcript().timelines:
+        if data.sample.timelines is None and transcript().timelines:
             # Under bounded transcripts Inspect hands hooks a long sample without its custom timelines.
             # The transcript still has them.
-            sample = sample.model_copy(update={"timelines": list(transcript().timelines)})
-        run.export([run.signals.sample_end(data.eval_id, data.sample_id, sample)])
+            sample = data.sample.model_copy(update={"timelines": list(transcript().timelines)})
+            data = dataclasses.replace(data, sample=sample)
+        run.export([run.signals.sample_end(data)])

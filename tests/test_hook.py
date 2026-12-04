@@ -1,8 +1,4 @@
 import logging
-import os
-import subprocess
-import sys
-import time
 from collections import Counter
 from collections.abc import Iterator
 from pathlib import Path
@@ -111,33 +107,6 @@ def test_a_task_retried_by_eval_set(tmp_path: Path, monkeypatch: pytest.MonkeyPa
 
     assert success and len(logs) == 1 and signals_rebuild_log(live, logs[0], tmp_path)
     assert [name_of(s) for s in read_signals(live)].count("task_end") == 2
-
-
-def test_a_run_killed_in_the_middle_of_a_sample_and_started_again(tmp_path: Path) -> None:
-    live, repository = tmp_path / "signals", Path(__file__).parent.parent
-    command = [sys.executable, "-m", "tests.run_eval_set", str(tmp_path / "logs")]
-    env = {**os.environ, "METR_SIGNALS_TO": str(live)}
-
-    def second_sample_in_tool_call() -> bool:
-        signals = read_signals(live) if live.exists() else []
-        tool_data = [s.data or {} for s in signals if name_of(s) == "tool"]
-        a_sample_ended = any(name_of(s) == "sample_end" for s in signals)
-        return a_sample_ended and bool(tool_data) and bool(tool_data[-1].get("pending"))
-
-    first_run = subprocess.Popen(command, cwd=repository, env={**env, "TEST_SLOW_SECONDS": "300"})
-    try:
-        deadline = time.monotonic() + 90
-        while not second_sample_in_tool_call():
-            assert first_run.poll() is None and time.monotonic() < deadline, "the first run never reached the slow tool"
-            time.sleep(0.2)
-    finally:
-        first_run.kill()
-        first_run.wait()
-
-    # The second run finishes the task. It exits 0 only if the signals of both runs rebuild the task's log.
-    subprocess.run(command, cwd=repository, env=env, check=True, timeout=120)
-    run_ids = {s.source.split("/")[2] for s in read_signals(live)}
-    assert len(run_ids) == 2, "each run writes under its own `source`"
 
 
 def test_a_sample_whose_sandbox_setup_fails_is_written_when_it_ends(

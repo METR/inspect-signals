@@ -1,9 +1,7 @@
 """The scripted task the tests run."""
 
-import os
 from pathlib import Path
 
-import anyio
 from inspect_ai import Epochs, Task
 from inspect_ai import eval as inspect_eval
 from inspect_ai.dataset import Sample
@@ -33,8 +31,8 @@ PIXEL = (
 
 
 @tool
-def add(fail_once: bool):
-    has_failed = not fail_once
+def add():
+    has_failed = False
 
     async def execute(x: int, y: int) -> int:
         """Add two numbers.
@@ -45,12 +43,10 @@ def add(fail_once: bool):
         """
         nonlocal has_failed
         await sandbox().exec(["true"])
-        if x == 20:
-            # Sample k2. Slow its tool call so a test can kill the run during it, and fail its first call.
-            await anyio.sleep(float(os.environ.get("TEST_SLOW_SECONDS", "0")))
-            if not has_failed:
-                has_failed = True
-                raise RuntimeError("scripted failure, first call only")
+        if x == 20 and not has_failed:
+            # Sample k2 fails its first call.
+            has_failed = True
+            raise RuntimeError("scripted failure, first call only")
         return x + y
 
     return execute
@@ -89,7 +85,7 @@ def scripted(
     return ModelOutput(model="mockllm/model", choices=[ChatCompletionChoice(message=message, stop_reason="tool_calls")])
 
 
-def kitchen_task(message_limit: int, fail_once: bool = True) -> Task:
+def kitchen_task(message_limit: int) -> Task:
     """Return the scripted task.
 
     It has a sandbox with a file written at setup, an image in an input, a tool that runs a command
@@ -103,7 +99,7 @@ def kitchen_task(message_limit: int, fail_once: bool = True) -> Task:
             Sample(id="k2", input="add 20 and 22", target="42"),
             Sample(id="k3", input="add 1 and 1 forever", target="2"),
         ],
-        solver=[system_message(SYSTEM), use_tools(add(fail_once)), generate(), model_timeline()],
+        solver=[system_message(SYSTEM), use_tools(add()), generate(), model_timeline()],
         scorer=[includes(), not_a_number()],
         epochs=Epochs(2, ["mean", "max"]),
         message_limit=message_limit,

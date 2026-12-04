@@ -6,11 +6,12 @@ from collections import Counter
 from pathlib import Path
 
 import pydantic
+from inspect_ai import hooks
 from inspect_ai.log import read_eval_log_sample, read_eval_log_sample_summaries
 
 from metr_signals.inspect.compare import differing_paths
-from metr_signals.inspect.convert import decoded_data, log_header, sample_from_signals, sample_signals
-from metr_signals.inspect.produce import InspectSignals, TaskEnd, jsonable, log_producer
+from metr_signals.inspect.convert import log_header, parsed, sample_from_signals, sample_signals
+from metr_signals.inspect.produce import InspectSignals, jsonable, log_producer
 from metr_signals.signal import Signal
 
 
@@ -50,18 +51,18 @@ def check_log(path: str | Path) -> LogCheck:
     """
     header = log_header(path)
     spec = header.eval
-    signals = InspectSignals(log_producer(spec.eval_id), spec.run_id, spec.eval_set_id)
+    signals = InspectSignals(log_producer(spec.eval_id))
     check = LogCheck(file=Path(path).name)
 
-    task_end = _through_json(signals.task_end(header))
-    rebuilt_header = TaskEnd.model_validate(decoded_data(task_end)).log
-    check.header_differing_paths = differing_paths(jsonable(header), jsonable(rebuilt_header))
+    task_end = signals.task_end(hooks.TaskEnd(spec.eval_set_id, spec.run_id, spec.eval_id, header))
+    [rebuilt] = parsed([_through_json(task_end)], "task_end", hooks.TaskEnd)
+    check.header_differing_paths = differing_paths(jsonable(header), jsonable(rebuilt.log))
 
     for summary in read_eval_log_sample_summaries(str(path)):
         check.samples += 1
         try:
             sample = read_eval_log_sample(str(path), summary.id, summary.epoch, resolve_attachments=True)
-            stream = [_through_json(signal) for signal in sample_signals(signals, spec.eval_id, sample)]
+            stream = [_through_json(signal) for signal in sample_signals(signals, spec, sample)]
             paths = differing_paths(jsonable(sample), jsonable(sample_from_signals(stream)))
         except ValueError as error:  # includes pydantic's `ValidationError`
             check.failed_samples += 1
