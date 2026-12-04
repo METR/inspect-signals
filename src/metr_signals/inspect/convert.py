@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Iterator
 from pathlib import Path
-from typing import NamedTuple
 
 import pydantic
 from inspect_ai import hooks
@@ -25,23 +24,11 @@ from metr_signals.signal import Signal
 _EVENT_LIST = pydantic.TypeAdapter(list[Event])
 
 
-class _EndedSample(pydantic.BaseModel, extra="allow"):
-    """An ended sample's `id` and `epoch`. The rest of the sample is validated later, with its events."""
-
-    id: int | str
-    epoch: int
-
-
 class _SampleEnd(pydantic.BaseModel):
     """The `data` of a `sample_end` signal, with its sample not yet validated."""
 
     eval_id: str
-    sample: _EndedSample
-
-
-class _Ended(NamedTuple):
-    sample: _EndedSample
-    stream: list[Signal]
+    sample: dict[str, object]
 
 
 def log_header(path: str | Path) -> EvalLog:
@@ -82,7 +69,7 @@ def signals_from_log(path: str | Path) -> Iterator[Signal]:
     )
 
 
-def parsed[T](signals: Iterable[Signal], name: str, data_type: type[T]) -> list[T]:
+def parse_data[T](signals: Iterable[Signal], name: str, data_type: type[T]) -> list[T]:
     """Return the `data` of the signals named `name`, validated as `data_type`, in the order given."""
     adapter = pydantic.TypeAdapter(data_type)
     return [adapter.validate_python(signal.data) for signal in signals if name_of(signal) == name]
@@ -117,8 +104,8 @@ def final_events(signals: list[Signal]) -> list[Event]:
     # Only an event's signals have `originid`, Inspect's id for the event.
     data_by_event_uuid = {signal.originid: signal.data for signal in last_attempt if signal.originid is not None}
     # Message indexes run on across a sample's attempts, so the messages come from every attempt.
-    message_by_index = {data.index: data.message for data in parsed(signals, "message", Message)}
-    call_message_by_index = {data.index: data.message for data in parsed(signals, "call_message", CallMessage)}
+    message_by_index = {data.index: data.message for data in parse_data(signals, "message", Message)}
+    call_message_by_index = {data.index: data.message for data in parse_data(signals, "call_message", CallMessage)}
     pools = EventsData(
         messages=[message_by_index[index] for index in range(len(message_by_index))],
         calls=[call_message_by_index[index] for index in range(len(call_message_by_index))],
@@ -141,11 +128,11 @@ def logs_from_signals(signals: Iterable[Signal]) -> list[EvalLog]:
         if signal.subject is not None:
             stream_by_subject.setdefault(signal.subject, []).append(signal)
     tasks = [stream for subject, stream in stream_by_subject.items() if subject.startswith("task/")]
-    ended_by_eval_id: dict[str, list[_Ended]] = {}
-    for subject, stream in stream_by_subject.items():
-        if subject.startswith("sample/") and (ends := parsed(stream, "sample_end", _SampleEnd)):
-            ended_by_eval_id.setdefault(ends[0].eval_id, []).append(_Ended(ends[0].sample, stream))
-    return [_task_log(task, ended_by_eval_id) for task in tasks if parsed(task, "task_end", hooks.TaskEnd)]
+    ended_by_eval_id: dict[str, list[list[Signal]]] = {}
+    for stream in stream_by_subject.values():
+        for end in parse_data(stream, "sample_end", _SampleEnd):
+            ended_by_eval_id.setdefault(end.eval_id, []).append(stream)
+    return [_task_log(task, ended_by_eval_id) for task in tasks if parse_data(task, "task_end", hooks.TaskEnd)]
 
 
 def log_from_signals(signals: Iterable[Signal]) -> EvalLog:
@@ -156,28 +143,23 @@ def log_from_signals(signals: Iterable[Signal]) -> EvalLog:
     return logs[0]
 
 
-def _task_log(task: list[Signal], ended_by_eval_id: dict[str, list[_Ended]]) -> EvalLog:
+def _task_log(task: list[Signal], ended_by_eval_id: dict[str, list[list[Signal]]]) -> EvalLog:
     _validate_sequences(task)
     # In order of time, the `task_start` signals give the task's evals in order. A sample that ended
     # in a later eval replaces one with the same id and epoch.
     task = sorted(task, key=lambda signal: (signal.time, signal.sequence))
-    latest: dict[tuple[int | str, int], _Ended] = {}
-    for start in parsed(task, "task_start", hooks.TaskStart):
-        for ended in ended_by_eval_id.get(start.eval_id, []):
-            latest[(ended.sample.id, ended.sample.epoch)] = ended
-    log = parsed(task, "task_end", hooks.TaskEnd)[-1].log
-    log.samples = [_with_events(ended.sample, ended.stream) for ended in latest.values()]
+    latest: dict[tuple[int | str, int], EvalSample] = {}
+    for start in parse_data(task, "task_start", hooks.TaskStart):
+        for stream in ended_by_eval_id.get(start.eval_id, []):
+            sample = sample_from_signals(stream)
+            latest[(sample.id, sample.epoch)] = sample
+    log = parse_data(task, "task_end", hooks.TaskEnd)[-1].log
+    log.samples = list(latest.values())
     return log
 
 
-def _with_events(sample: _EndedSample, stream: list[Signal]) -> EvalSample:
+def sample_from_signals(stream: list[Signal]) -> EvalSample:
+    """Return the sample that a sample's stream rebuilds. Raise `ValueError` unless the stream has one `sample_end`."""
+    [end] = parse_data(stream, "sample_end", _SampleEnd)
     # Validate the sample together with its events: Inspect resolves a timeline's event ids against them.
-    return EvalSample.model_validate({**sample.model_dump(), "events": final_events(stream)})
-
-
-def sample_from_signals(signals: list[Signal]) -> EvalSample:
-    """Return the sample that a sample's stream rebuilds. Raise `ValueError` if the stream has no `sample_end`."""
-    ends = parsed(signals, "sample_end", _SampleEnd)
-    if not ends:
-        raise ValueError(f"{signals[0].subject} has no sample_end")
-    return _with_events(ends[0].sample, signals)
+    return EvalSample.model_validate({**end.sample, "events": final_events(stream)})

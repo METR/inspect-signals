@@ -187,7 +187,7 @@ class SampleEvents:
     def _json(self, data: dict[str, JsonValue]) -> dict[str, JsonValue]:
         return data if self._log_images else {key: without_images(value) for key, value in data.items()}
 
-    def _condensed(self, event: ModelEvent, out: list[Signal]) -> ModelEvent:
+    def _condense(self, event: ModelEvent, out: list[Signal]) -> ModelEvent:
         """Return the model event with its messages replaced by indexes. Append a signal to `out` for each new message."""
 
         def add(name: str, data: Message | CallMessage) -> int:
@@ -209,7 +209,7 @@ class SampleEvents:
         """Return the signals for one report of an event: its new messages, then the event."""
         out: list[Signal] = []
         if isinstance(event, ModelEvent):
-            event = self._condensed(event, out)
+            event = self._condense(event, out)
         if event.uuid is None:
             raise ValueError("an event has no uuid: the log was written before Inspect 0.3.113")
         report_in_between = bool(event.pending) and event.uuid in self._event_uuids_with_a_signal
