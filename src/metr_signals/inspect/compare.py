@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import re
 from collections import Counter
 from pathlib import Path
@@ -18,9 +17,6 @@ _LIST_INDEX = re.compile(r"/\d+(?=/|$)")
 
 def differing_paths(original: JsonValue, rebuilt: JsonValue) -> Counter[str]:
     """Count the JSON Patch operations that turn `original` into `rebuilt`, by path with each list index written `[]`."""
-    # Equal values are the usual case, and `make_patch` is slow on large ones.
-    if json.dumps(original, sort_keys=True) == json.dumps(rebuilt, sort_keys=True):
-        return Counter()
     return Counter(_LIST_INDEX.sub("/[]", operation["path"]) for operation in jsonpatch.make_patch(original, rebuilt))
 
 
