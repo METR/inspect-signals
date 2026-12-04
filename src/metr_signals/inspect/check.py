@@ -2,72 +2,33 @@
 
 from __future__ import annotations
 
-import dataclasses
 from collections import Counter
 from pathlib import Path
 from typing import TypedDict
 
 import pydantic
 from inspect_ai.log import read_eval_log_sample, read_eval_log_sample_summaries
-from pydantic import JsonValue
 
-from metr_signals.inspect.compare import differences
-from metr_signals.inspect.convert import log_header, sample_from_signals
-from metr_signals.inspect.produce import InspectSignals, SampleEvents, TaskEnd, jsonable_python, log_producer, name_of
-from metr_signals.signal import Signal, decode_data
-
-# What a log or sample that cannot be converted raises. pydantic's `ValidationError` is a `ValueError`.
-CONVERSION_ERRORS = (ValueError,)
+from metr_signals.inspect.compare import differing_paths
+from metr_signals.inspect.convert import decoded_data, log_header, sample_from_signals, sample_signals
+from metr_signals.inspect.produce import InspectSignals, TaskEnd, jsonable, log_producer
+from metr_signals.signal import Signal
 
 
 class LogCheck(TypedDict):
     file: str
-    written_by_inspect: str | None
-    status: str
     samples: int
-    samples_without_uuid: int
-    samples_that_differ: int
-    samples_that_failed: int
+    differing_samples: int
+    failed_samples: int
     signals: int
-    signal_bytes: int
-    largest_signal_bytes: int
-    signals_by_type: dict[str, int]
     header_differing_paths: dict[str, int]
     differing_paths: dict[str, int]
     errors: dict[str, int]
-    sample_fields_seen: dict[str, int]
 
 
 def passed(check: LogCheck) -> bool:
-    """Return True if the header and every sample came back the same. A sample with no uuid counts as a failure."""
-    return not (
-        check["samples_that_differ"]
-        or check["samples_that_failed"]
-        or check["samples_without_uuid"]
-        or check["header_differing_paths"]
-    )
-
-
-@dataclasses.dataclass
-class _Tally:
-    signals: int = 0
-    signal_bytes: int = 0
-    largest_signal_bytes: int = 0
-    signals_by_type: Counter[str] = dataclasses.field(default_factory=lambda: Counter[str]())
-
-    def through_json(self, signal: Signal) -> Signal:
-        """Count the signal and return it parsed from its JSON line, as a consumer receives it."""
-        line = signal.to_json()
-        size = len(line.encode())
-        self.signals += 1
-        self.signal_bytes += size
-        self.largest_signal_bytes = max(self.largest_signal_bytes, size)
-        self.signals_by_type[name_of(signal)] += 1
-        return Signal.from_json(line)
-
-
-def _paths(original: dict[str, JsonValue], rebuilt: dict[str, JsonValue]) -> Counter[str]:
-    return Counter(difference.path for difference in differences(original, rebuilt))
+    """Return True if the header and every sample came back the same."""
+    return not (check["differing_samples"] or check["failed_samples"] or check["header_differing_paths"])
 
 
 def reason(error: BaseException) -> str:
@@ -75,6 +36,10 @@ def reason(error: BaseException) -> str:
     if isinstance(error, pydantic.ValidationError):
         return f"ValidationError: {error.error_count()} in {error.title}"
     return f"{type(error).__name__}: {str(error).partition('\n')[0][:120]}"
+
+
+def _through_json(signal: Signal) -> Signal:
+    return Signal.from_json(signal.to_json())
 
 
 def check_log(path: str | Path) -> LogCheck:
@@ -85,52 +50,36 @@ def check_log(path: str | Path) -> LogCheck:
     header = log_header(path)
     spec = header.eval
     signals = InspectSignals(log_producer(spec.eval_id), spec.run_id, spec.eval_set_id)
-    tally = _Tally()
     counts: Counter[str] = Counter()
     differing: Counter[str] = Counter()
     errors: Counter[str] = Counter()
-    fields_seen: Counter[str] = Counter()
 
-    tally.through_json(signals.task_start(spec, header.plan))
-    task_end = tally.through_json(signals.task_end(header))
-    rebuilt_header = TaskEnd.model_validate(decode_data(task_end.data or {})).log
-    header_paths = _paths(jsonable_python(header), jsonable_python(rebuilt_header))
+    task_end = _through_json(signals.task_end(header))
+    rebuilt_header = TaskEnd.model_validate(decoded_data(task_end)).log
+    header_paths = differing_paths(jsonable(header), jsonable(rebuilt_header))
 
     for summary in read_eval_log_sample_summaries(str(path)):
         counts["samples"] += 1
         try:
             sample = read_eval_log_sample(str(path), summary.id, summary.epoch, resolve_attachments=True)
-            if sample.uuid is None:
-                counts["without_uuid"] += 1
-                continue
-            events = SampleEvents(signals, sample.uuid)
-            stream = [tally.through_json(s) for event in sample.events for s in events.signals(event)]
-            stream.append(tally.through_json(signals.sample_end(spec.eval_id, sample)))
-            original = jsonable_python(sample)
-            fields_seen.update(field for field, value in original.items() if value not in (None, [], {}))
-            paths = _paths(original, jsonable_python(sample_from_signals(stream)))
-        except CONVERSION_ERRORS as error:
+            stream = [_through_json(signal) for signal in sample_signals(signals, spec.eval_id, sample)]
+            paths = differing_paths(jsonable(sample), jsonable(sample_from_signals(stream)))
+        except ValueError as error:  # includes pydantic's `ValidationError`
             counts["failed"] += 1
             errors[reason(error)] += 1
             continue
+        counts["signals"] += len(stream)
         if paths:
-            counts["differ"] += 1
+            counts["differing"] += 1
             differing.update(paths)
 
     return LogCheck(
         file=Path(path).name,
-        written_by_inspect=(spec.packages or {}).get("inspect_ai"),
-        status=header.status,
         samples=counts["samples"],
-        samples_without_uuid=counts["without_uuid"],
-        samples_that_differ=counts["differ"],
-        samples_that_failed=counts["failed"],
-        signals=tally.signals,
-        signal_bytes=tally.signal_bytes,
-        largest_signal_bytes=tally.largest_signal_bytes,
-        signals_by_type=dict(tally.signals_by_type),
+        differing_samples=counts["differing"],
+        failed_samples=counts["failed"],
+        signals=counts["signals"],
         header_differing_paths=dict(header_paths),
         differing_paths=dict(differing),
         errors=dict(errors),
-        sample_fields_seen=dict(fields_seen),
     )

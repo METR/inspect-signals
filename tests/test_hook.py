@@ -18,7 +18,7 @@ from inspect_ai.solver import generate
 
 from metr_signals import read_signals
 from metr_signals.inspect import log_from_signals
-from metr_signals.inspect.compare import compare_meaning
+from metr_signals.inspect.compare import compare_logs
 from metr_signals.inspect.produce import name_of
 from tests import tasks
 
@@ -44,7 +44,7 @@ def clear_settings(monkeypatch: pytest.MonkeyPatch) -> None:
 def rebuilds(directory: Path, log: EvalLog, tmp_path: Path) -> bool:
     """Return True if the signals in `directory` rebuild `log`."""
     write_eval_log(log_from_signals(read_signals(directory)), str(tmp_path / "rebuilt.eval"))
-    return compare_meaning(Path(log.location), tmp_path / "rebuilt.eval") == {}
+    return compare_logs(Path(log.location), tmp_path / "rebuilt.eval") == {}
 
 
 @pytest.mark.parametrize(

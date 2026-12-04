@@ -9,13 +9,12 @@ from __future__ import annotations
 import datetime
 import logging
 import os
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from typing import override
 
-from inspect_ai.event import Event, ModelEvent
+from inspect_ai.event import Event
 from inspect_ai.hooks import Hooks, RunEnd, SampleAttemptEnd, SampleAttemptStart, SampleEnd, TaskEnd, TaskStart
-from inspect_ai.log import Transcript, read_eval_log_async, transcript
-from pydantic import JsonValue
+from inspect_ai.log import Transcript, read_eval_log_async, resolve_event_calls, transcript
 
 from metr_signals.exporters import Exporter, open_exporter
 from metr_signals.inspect.produce import InspectSignals, SampleEvents, local_producer, runner_producer
@@ -25,36 +24,10 @@ logger = logging.getLogger(__name__)
 
 TO_ENV = "METR_SIGNALS_TO"
 JOB_ENV = "METR_SIGNALS_JOB"
-# Inspect's prefix for a reference to an attachment. Inspect's own constant and resolver are private.
-ATTACHMENT = "attachment://"
 
 
 def _now() -> datetime.datetime:
     return datetime.datetime.now(datetime.UTC)
-
-
-def _resolve_attachments(value: JsonValue, attachments: Mapping[str, str]) -> JsonValue:
-    """Return `value` with each `attachment://<key>` string replaced by the text Inspect stores under that key."""
-    if isinstance(value, str) and value.startswith(ATTACHMENT):
-        return attachments.get(value.removeprefix(ATTACHMENT), value)
-    if isinstance(value, list):
-        return [_resolve_attachments(item, attachments) for item in value]
-    if isinstance(value, dict):
-        return {key: _resolve_attachments(item, attachments) for key, item in value.items()}
-    return value
-
-
-def _with_resolved_call(event: Event, attachments: Mapping[str, str]) -> Event:
-    """Return a model event with the attachment references in its provider call resolved.
-
-    After the first report of a call, Inspect replaces the call's long strings with references to
-    text it keeps on the transcript.
-    """
-    if not isinstance(event, ModelEvent) or event.call is None:
-        return event
-    request = _resolve_attachments(event.call.request, attachments)
-    response = _resolve_attachments(event.call.response, attachments)
-    return event.model_copy(update={"call": event.call.model_copy(update={"request": request, "response": response})})
 
 
 class SignalHooks(Hooks):
@@ -116,7 +89,10 @@ class SignalHooks(Hooks):
         events.new_attempt()
 
         def recorded(event: Event) -> None:
-            self._emit(events.signals(_with_resolved_call(event, current.attachments)))
+            # After the first report of a model call, Inspect replaces the call's long strings with
+            # references to attachments on the transcript.
+            [resolved] = resolve_event_calls([event], current.attachments)
+            self._emit(events.signals(resolved))
 
         for event in current.events:
             recorded(event)
@@ -172,7 +148,7 @@ class SignalHooks(Hooks):
             # Under bounded transcripts Inspect hands hooks a long sample without its custom timelines.
             # The transcript still has them.
             sample = sample.model_copy(update={"timelines": list(transcript().timelines)})
-        self._emit([self._run(data.run_id, data.eval_set_id).sample_end(data.eval_id, sample)])
+        self._emit([self._run(data.run_id, data.eval_set_id).sample_end(data.eval_id, data.sample_id, sample)])
 
     @override
     async def on_run_end(self, data: RunEnd) -> None:

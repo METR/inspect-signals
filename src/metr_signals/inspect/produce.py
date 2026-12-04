@@ -7,7 +7,7 @@ import datetime
 import hashlib
 import json
 import re
-from typing import ClassVar, NamedTuple
+from typing import ClassVar, NamedTuple, overload
 
 import inspect_ai
 import pydantic
@@ -38,13 +38,13 @@ IMAGE_REMOVED = "<base64-data-removed>"
 _DATA_URI = re.compile(r"^data:[^,]*;base64,")
 
 
-def _jsonable(value: object) -> JsonValue:
-    return to_jsonable_python(value, exclude_none=True, fallback=lambda _: None)
-
-
-def jsonable_python(model: pydantic.BaseModel) -> dict[str, JsonValue]:
+@overload
+def jsonable(value: pydantic.BaseModel) -> dict[str, JsonValue]: ...
+@overload
+def jsonable(value: object) -> JsonValue: ...
+def jsonable(value: object) -> JsonValue:
     """Return an Inspect object as JSON values, leaving out fields that are None, as Inspect does in a log."""
-    return to_jsonable_python(model, exclude_none=True, fallback=lambda _: None)
+    return to_jsonable_python(value, exclude_none=True, fallback=lambda _: None)
 
 
 def without_images(value: JsonValue) -> JsonValue:
@@ -68,7 +68,8 @@ class SignalData(pydantic.BaseModel, frozen=True):
 
     def to_json_values(self) -> dict[str, JsonValue]:
         """Return every field as JSON values. Inside a field, None is left out, as Inspect does in a log."""
-        return {field: _jsonable(getattr(self, field)) for field in type(self).model_fields}
+        # Convert each field by itself: as part of this model, pydantic writes an infinity in Inspect's metadata as null.
+        return {field: jsonable(getattr(self, field)) for field in type(self).model_fields}
 
 
 class _RunData(SignalData, frozen=True):
@@ -170,25 +171,22 @@ class InspectSignals:
             type, subject, time, data, subject=subject, dataschema=DATASCHEMA, originid=originid
         )
 
-    def _signal(self, data: SignalData, subject: str, time: datetime.datetime | str) -> Signal:
-        return self.signal(data.name, subject, time, data.to_json_values())
-
     def task_start(self, spec: EvalSpec, plan: EvalPlan) -> Signal:
         data = TaskStart(eval_set_id=self.eval_set_id, run_id=self.run_id, eval_id=spec.eval_id, spec=spec, plan=plan)
-        return self._signal(data, task_subject(spec.task_id), spec.created)
+        return self.signal(data.name, task_subject(spec.task_id), spec.created, data.to_json_values())
 
     def task_end(self, log: EvalLog) -> Signal:
         header = log.model_copy(update={"samples": None})
         # The log of a killed run has no completion time.
         time = header.stats.completed_at or header.stats.started_at or header.eval.created
         data = TaskEnd(eval_set_id=self.eval_set_id, run_id=self.run_id, eval_id=header.eval.eval_id, log=header)
-        return self._signal(data, task_subject(header.eval.task_id), time)
+        return self.signal(data.name, task_subject(header.eval.task_id), time, data.to_json_values())
 
     def sample_attempt_start(self, eval_id: str, sample_uuid: str, attempt: int, time: datetime.datetime) -> Signal:
         data = SampleAttemptStart(
             eval_set_id=self.eval_set_id, run_id=self.run_id, eval_id=eval_id, sample_id=sample_uuid, attempt=attempt
         )
-        return self._signal(data, sample_subject(sample_uuid), time)
+        return self.signal(data.name, sample_subject(sample_uuid), time, data.to_json_values())
 
     def sample_attempt_end(
         self,
@@ -208,11 +206,9 @@ class InspectSignals:
             will_retry=will_retry,
             error=error,
         )
-        return self._signal(data, sample_subject(sample_uuid), time)
+        return self.signal(data.name, sample_subject(sample_uuid), time, data.to_json_values())
 
-    def sample_end(self, eval_id: str, sample: EvalSample) -> Signal:
-        if sample.uuid is None:
-            raise ValueError(f"sample {sample.id} epoch {sample.epoch} has no uuid: written before Inspect 0.3.70")
+    def sample_end(self, eval_id: str, sample_uuid: str, sample: EvalSample) -> Signal:
         # A retried sample keeps events of its failed attempts in `error_retries`. Their provider calls
         # refer to text in the sample's attachments, so resolve the attachments before dropping them.
         resolved = resolve_sample_attachments(sample.model_copy(update={"events": [], "events_data": None}), "full")
@@ -220,13 +216,14 @@ class InspectSignals:
             eval_set_id=self.eval_set_id,
             run_id=self.run_id,
             eval_id=eval_id,
-            sample_id=sample.uuid,
+            sample_id=sample_uuid,
             sample=resolved.model_copy(update={"attachments": {}}),
         )
+        # A sample logged before Inspect 0.3.154 has no `completed_at`.
         time = sample.completed_at or (sample.events[-1].timestamp if sample.events else sample.started_at)
         if time is None:
-            raise ValueError(f"sample {sample.uuid} has no completion time, start time or events")
-        return self._signal(data, sample_subject(sample.uuid), time)
+            raise ValueError(f"sample {sample_uuid} has no completion time, start time or events")
+        return self.signal(data.name, sample_subject(sample_uuid), time, data.to_json_values())
 
 
 class _HeldReport(NamedTuple):
@@ -289,7 +286,7 @@ class SampleEvents:
             event = self._condensed(event, out)
         if event.uuid is None:
             raise ValueError("an event has no uuid: the log was written before Inspect 0.3.113")
-        data = self._json(jsonable_python(event))
+        data = self._json(jsonable(event))
         digest = hashlib.blake2b(json.dumps(data, sort_keys=True).encode(), digest_size=16).digest()
         same_as_last_written = self._written_digest_by_event_uuid.get(event.uuid) == digest
         report_in_between = bool(event.pending) and event.uuid in self._written_digest_by_event_uuid

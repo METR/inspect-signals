@@ -25,7 +25,6 @@ from metr_signals.inspect.produce import (
     InspectSignals,
     Message,
     SampleAttemptEnd,
-    SampleAttemptStart,
     SampleEnd,
     SampleEvents,
     SignalData,
@@ -36,8 +35,7 @@ from metr_signals.inspect.produce import (
 )
 from metr_signals.signal import Signal, decode_data
 
-_events = pydantic.TypeAdapter(list[Event])
-_NOT_EVENTS = {model.name for model in (Message, CallMessage, SampleAttemptStart, SampleAttemptEnd, SampleEnd)}
+_EVENT_LIST = pydantic.TypeAdapter(list[Event])
 
 
 class _EndedSample(pydantic.BaseModel, extra="allow"):
@@ -65,6 +63,16 @@ def log_header(path: str | Path) -> EvalLog:
     return read_eval_log(str(path), header_only=True)
 
 
+def sample_signals(signals: InspectSignals, eval_id: str, sample: EvalSample) -> Iterator[Signal]:
+    """Yield a finished sample's signals: its events and messages, then its end. Raise `ValueError` if it has no uuid."""
+    if sample.uuid is None:
+        raise ValueError(f"sample {sample.id} epoch {sample.epoch} has no uuid: written before Inspect 0.3.70")
+    events = SampleEvents(signals, sample.uuid)
+    for event in sample.events:
+        yield from events.signals(event)
+    yield signals.sample_end(eval_id, sample.uuid, sample)
+
+
 def signals_from_log(path: str | Path, job: str | None = None) -> Iterator[Signal]:
     """Yield the signals of a finished `.eval` log: the task's start, each sample's events and end, the task's end.
 
@@ -77,24 +85,20 @@ def signals_from_log(path: str | Path, job: str | None = None) -> Iterator[Signa
     # Read one sample at a time, in the log's order, which is the order the samples finished.
     for summary in read_eval_log_sample_summaries(str(path)):
         sample = read_eval_log_sample(str(path), summary.id, summary.epoch, resolve_attachments=True)
-        if sample.uuid is None:
-            raise ValueError(f"sample {sample.id} epoch {sample.epoch} has no uuid: written before Inspect 0.3.70")
-        events = SampleEvents(signals, sample.uuid)
-        for event in sample.events:
-            yield from events.signals(event)
-        yield signals.sample_end(spec.eval_id, sample)
+        yield from sample_signals(signals, spec.eval_id, sample)
     yield signals.task_end(header)
 
 
-def _data(signal: Signal) -> dict[str, JsonValue]:
-    if signal.data is None or signal.dataref is not None:
-        raise ValueError(f"signal {signal.id} does not have its data here")
+def decoded_data(signal: Signal) -> dict[str, JsonValue]:
+    """Return a signal's `data` with its non-finite numbers decoded. Raise `ValueError` if the signal has no data."""
+    if signal.data is None:
+        raise ValueError(f"signal {signal.id} has no data")
     return decode_data(signal.data)
 
 
 def _parsed[T: SignalData](signals: Iterable[Signal], model: type[T]) -> list[T]:
     """Return the `data` of the signals of `model`'s type, in the order given."""
-    return [model.model_validate(_data(signal)) for signal in signals if name_of(signal) == model.name]
+    return [model.model_validate(decoded_data(signal)) for signal in signals if name_of(signal) == model.name]
 
 
 def _validate_sequences(signals: Iterable[Signal]) -> None:
@@ -109,31 +113,25 @@ def _validate_sequences(signals: Iterable[Signal]) -> None:
 
 
 def final_events(signals: list[Signal]) -> list[Event]:
-    """Return a sample's events as its log has them, from the sample's signals.
+    """Return a sample's events as its log has them, from the signals of the sample's stream.
 
-    Use the last attempt: the signals after the last `sample_attempt_end` that says Inspect will retry.
-    An event has a signal for its first report and one for its completion. Keep the position of the
-    first and the `data` of the last. Then put each message back into the model events.
-
-    Raise `ValueError` if the signals come from more than one stream, or the stream has a hole.
+    The events are those of the last attempt: the signals after the last `sample_attempt_end` that
+    says Inspect will retry. An event keeps the position of its first signal and the `data` of its
+    last. Raise `ValueError` if the stream has a hole.
     """
-    sources = {signal.source for signal in signals}
-    if len(sources) > 1:
-        raise ValueError(f"{signals[0].subject} has signals from {len(sources)} streams: {sorted(sources)}")
     _validate_sequences(signals)
     signals = sorted(signals, key=lambda signal: signal.sequence)
     retried_at = [
         position
-        for position, signal in enumerate(signals)
-        if name_of(signal) == SampleAttemptEnd.name and SampleAttemptEnd.model_validate(_data(signal)).will_retry
+        for position, attempt_end in enumerate(signals)
+        if name_of(attempt_end) == SampleAttemptEnd.name
+        and SampleAttemptEnd.model_validate(decoded_data(attempt_end)).will_retry
     ]
     last_attempt = signals[retried_at[-1] + 1 :] if retried_at else signals
-    data_by_event_uuid: dict[str, dict[str, JsonValue]] = {}
-    for signal in last_attempt:
-        if name_of(signal) not in _NOT_EVENTS:
-            if signal.originid is None:
-                raise ValueError(f"event signal {signal.id} has no originid")
-            data_by_event_uuid[signal.originid] = _data(signal)
+    # Only an event's signals have `originid`, Inspect's id for the event.
+    data_by_event_uuid = {
+        signal.originid: decoded_data(signal) for signal in last_attempt if signal.originid is not None
+    }
     # A message keeps its index for the whole sample, so the messages come from every attempt.
     message_by_index = {data.index: data.message for data in _parsed(signals, Message)}
     call_message_by_index = {data.index: data.message for data in _parsed(signals, CallMessage)}
@@ -141,20 +139,19 @@ def final_events(signals: list[Signal]) -> list[Event]:
         messages=[message_by_index[index] for index in range(len(message_by_index))],
         calls=[call_message_by_index[index] for index in range(len(call_message_by_index))],
     )
-    return expand_events(_events.validate_python(list(data_by_event_uuid.values())), pools)
+    return expand_events(_EVENT_LIST.validate_python(list(data_by_event_uuid.values())), pools)
 
 
 def logs_from_signals(signals: Iterable[Signal]) -> list[EvalLog]:
     """Return the log of every task among these signals that has ended, in the order the tasks started.
 
-    `eval_set()` can retry a task, and a restarted runner can resume one. Each attempt has its own
-    eval id and runs only the samples that are not logged yet, and Inspect writes one log with every
-    attempt's samples. A task's log is therefore its last `task_end` and, for each sample id and
-    epoch, the sample that ended last. Attempts are ordered by the order the signals are given in,
-    because each attempt has its own sources and `sequence` cannot order them. A signal given twice
-    (the same `id`) counts once.
+    `eval_set()` can run a task again, and a restarted runner can resume one. Each such eval has its
+    own eval id and sources, and Inspect writes one log with the samples of all of them. The task's
+    log is rebuilt the same way: its last `task_end` and, for each sample id and epoch, the sample
+    that ended last. Give the signals in the order they were written: `sequence` cannot order two
+    evals. A signal given twice (the same `id`) counts once.
 
-    Raise `ValueError` if a stream that a log is rebuilt from has a hole. One such stream fails the whole call.
+    Raise `ValueError` if a stream that a log is rebuilt from has a hole.
     """
     stream_by_subject: dict[str, list[Signal]] = {}
     seen_ids: set[str] = set()
@@ -180,8 +177,8 @@ def log_from_signals(signals: Iterable[Signal]) -> EvalLog:
 
 def _task_log(task: list[Signal], ended_by_eval_id: dict[str, list[_Ended]]) -> EvalLog:
     _validate_sequences(task)
-    # Each attempt at the task has its own eval id, and the `task_start` signals give the attempts in
-    # order. A sample that ended in a later attempt replaces one with the same id and epoch.
+    # The `task_start` signals give the task's evals in order. A sample that ended in a later eval
+    # replaces one with the same id and epoch.
     latest: dict[tuple[int | str, int], _Ended] = {}
     for start in _parsed(task, TaskStart):
         for ended in ended_by_eval_id.get(start.eval_id, []):

@@ -22,12 +22,14 @@ from inspect_ai.solver import Generate, TaskState, generate, solver, system_mess
 from inspect_ai.tool import ToolCall, ToolChoice, ToolInfo, tool
 from inspect_ai.util import sandbox
 
-SYSTEM = "You are a careful calculator. " + "Always use the tools you are given rather than doing sums yourself. " * 3
-FAIL_ONCE_FOR: set[tuple[int, int]] = set()
+# Longer than 100 characters, so Inspect stores it as an attachment.
+SYSTEM = "You are a careful calculator. Always use the tools you are given rather than doing sums yourself, even when the sum is easy."
 
 
 @tool
-def add():
+def add(fail_once: bool):
+    has_failed = not fail_once
+
     async def execute(x: int, y: int) -> int:
         """Add two numbers.
 
@@ -35,13 +37,14 @@ def add():
             x: first number
             y: second number
         """
+        nonlocal has_failed
         await sandbox().exec(["true"])
         if x == 20:
-            # Slow the tool call of sample k2, so the demo shows it in progress and a test can kill the run during it.
+            # Sample k2. Slow its tool call so a test can kill the run during it, and fail its first call.
             await anyio.sleep(float(os.environ.get("TEST_SLOW_SECONDS", "0")))
-        if (x, y) in FAIL_ONCE_FOR:
-            FAIL_ONCE_FOR.discard((x, y))
-            raise RuntimeError("scripted failure, first attempt only")
+            if not has_failed:
+                has_failed = True
+                raise RuntimeError("scripted failure, first call only")
         return x + y
 
     return execute
@@ -80,21 +83,20 @@ def scripted(
     return ModelOutput(model="mockllm/model", choices=[ChatCompletionChoice(message=message, stop_reason="tool_calls")])
 
 
-def kitchen_task(message_limit: int) -> Task:
-    """Return the kitchen-sink task.
+def kitchen_task(message_limit: int, fail_once: bool = True) -> Task:
+    """Return the scripted task.
 
     It has a sandbox with a file written at setup, a tool that runs a command in the sandbox, a
     sample that fails once and is retried, a sample that runs until its message limit, a NaN score,
     a custom timeline, and two epochs with two reducers.
     """
-    FAIL_ONCE_FOR.add((20, 22))
     return Task(
         dataset=[
             Sample(id="k1", input="add 2 and 3", target="5", files={"notes.txt": "hello"}),
             Sample(id="k2", input="add 20 and 22", target="42"),
             Sample(id="k3", input="add 1 and 1 forever", target="2"),
         ],
-        solver=[system_message(SYSTEM), use_tools(add()), generate(), model_timeline()],
+        solver=[system_message(SYSTEM), use_tools(add(fail_once)), generate(), model_timeline()],
         scorer=[includes(), not_a_number()],
         epochs=Epochs(2, ["mean", "max"]),
         message_limit=message_limit,
@@ -103,7 +105,10 @@ def kitchen_task(message_limit: int) -> Task:
 
 
 def run_kitchen(log_dir: Path, message_limit: int = 14) -> EvalLog:
-    """Run the kitchen-sink task once: six samples, one of them retried after an error."""
+    """Run the scripted task once: six samples, one of them retried after an error.
+
+    Sample k3 calls the tool on every turn. A limit of 14 messages stops it after six calls.
+    """
     task, model = kitchen_task(message_limit), get_model("mockllm/model", custom_outputs=scripted)
     [log] = inspect_eval(task, model=model, log_dir=str(log_dir), display="none", log_model_api=True, retry_on_error=1)
     return log
