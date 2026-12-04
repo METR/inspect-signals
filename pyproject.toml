@@ -1,7 +1,7 @@
 [project]
 name = "metr-signals"
 version = "0.0.1"
-description = "Signals (CloudEvents 1.0), where they go, and Inspect as a producer of them."
+description = "CloudEvents signals, exporters for them, and an Inspect hook that produces them."
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = ["inspect-ai>=0.3.292", "pydantic>=2.9", "jsonpatch>=1.32"]
@@ -17,7 +17,7 @@ build-backend = "hatchling.build"
 packages = ["src/metr_signals"]
 
 # The Inspect build Hawk pins (hawk/pyproject.toml) plus METR/inspect_ai#60, which makes public what
-# this package needs: the message pool indexes.
+# this package needs: Transcript.subscribe_store(), the message pool indexes and resolve_event_calls.
 [tool.uv.sources]
 inspect-ai = { git = "https://github.com/METR/inspect_ai", rev = "67e16d86f8ab4673504dbc39c439cb7d677bdaa8" }
 
@@ -50,7 +50,6 @@ root = "tests"
 extraPaths = ["."]
 reportUnknownVariableType = false
 reportUnusedParameter = false
-reportPrivateUsage = false
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

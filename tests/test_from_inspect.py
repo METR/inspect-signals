@@ -16,7 +16,7 @@ def test_a_log_as_signals_sends_each_message_once(tmp_path: Path) -> None:
     task = Task(dataset=[Sample(id="q1", input="add 2 and 3")], solver=solver)
     [log] = inspect_eval(task, model="mockllm/model", log_dir=str(tmp_path), log_format="eval", display="none")
 
-    signals = list(signals_from_log(log.location, job="job-1"))
+    signals = list(signals_from_log(log.location))
 
     # The task and the sample each have a stream, numbered from 1.
     sequences_by_stream: dict[str, list[int]] = {}
@@ -24,7 +24,6 @@ def test_a_log_as_signals_sends_each_message_once(tmp_path: Path) -> None:
         sequences_by_stream.setdefault(signal.source.split("/")[-2], []).append(int(signal.sequence))
     assert sorted(sequences_by_stream) == ["sample", "task"]
     assert all(numbers == list(range(1, len(numbers) + 1)) for numbers in sequences_by_stream.values())
-    assert {signal.job for signal in signals} == {"job-1"}
     # Two model calls share a conversation of four messages. Each message is one signal, and each
     # model signal refers to its messages by index range.
     as_message = pydantic.TypeAdapter(Message).validate_python

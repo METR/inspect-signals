@@ -1,4 +1,4 @@
-"""Compare two Inspect logs as Inspect reads them."""
+"""Compare two Inspect logs as Inspect reads them. The brief: https://docs.google.com/document/d/1H7o8T8VhAVExh0txhJzyekRH5cA-A68g3Au24qmdkWU/edit"""
 
 from __future__ import annotations
 
