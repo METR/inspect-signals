@@ -21,7 +21,7 @@ def main() -> None:
 def check(logs: tuple[str, ...]) -> None:
     """Convert each .eval log in LOGS to signals and back, and print what differs, one JSON line per log.
 
-    Exit 1 if a log cannot be read, or a sample differs or cannot be converted.
+    Exit 1 if a log cannot be read, or a sample or the header differs or cannot be converted.
     """
     all_passed = True
     for path in logs:

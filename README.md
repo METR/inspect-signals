@@ -54,7 +54,7 @@ The package needs an Inspect build with [METR/inspect_ai#60](https://github.com/
 metr-signals check <log.eval> [<log.eval> ...]
 ```
 
-`check` converts each sample of a log to signals, to JSON lines, and back. It prints one line of JSON per log: counts, and the path of each field that differs. The paths include the keys of a log's `metadata` and `store`, and no values. It exits 1 if a log cannot be read, or a sample differs or cannot be converted. A log from before Inspect 0.3.113 (July 2025) fails, because its events have no ids.
+`check` converts each sample of a log to signals, to JSON lines, and back. It prints one line of JSON per log: counts, and the path of each field that differs. The paths include the keys of a log's `metadata` and `store`, and no values. It exits 1 if a log cannot be read, or a sample or the header differs or cannot be converted. A log from before Inspect 0.3.113 (July 2025) fails, because its events have no ids.
 
 ## Limits
 
