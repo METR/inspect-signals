@@ -1084,6 +1084,7 @@ version = "0.0.1"
 source = { editable = "." }
 dependencies = [
     { name = "inspect-ai" },
+    { name = "jsonpatch" },
     { name = "pydantic" },
 ]
 
@@ -1098,6 +1099,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "inspect-ai", git = "https://github.com/METR/inspect_ai?rev=67e16d86f8ab4673504dbc39c439cb7d677bdaa8" },
+    { name = "jsonpatch", specifier = ">=1.32" },
     { name = "pydantic", specifier = ">=2.9" },
 ]
 

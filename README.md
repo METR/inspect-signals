@@ -40,9 +40,19 @@ The package needs an Inspect build with [METR/inspect_ai#60](https://github.com/
 - Order a stream by `sequence`, not `time`. A signal carries its event's own timestamp, and Inspect sets a model event's timestamp again when the call completes.
 - A converted log's sources start `/log/<eval id>/`.
 
+## Signals back to a log
+
+`log_from_signals(signals)` rebuilds the log of one task. `logs_from_signals(signals)` rebuilds one log for each task that has ended. A log converted to signals and back has the same JSON as the log Inspect reads, apart from the cases under Limits.
+
+- `logs_from_signals` raises `ValueError` for a stream with a hole in `sequence`.
+
+`metr_signals.inspect.compare.compare_logs(original, rebuilt)` returns the paths where two logs differ.
+
 ## Limits
 
 - The only exporter writes to a local directory. An exporter for the Signal Stream, retries, moving large data to storage and holding a run are [PLT-1487](https://linear.app/metrevals/issue/PLT-1487). Until then a failed write loses the signal.
+- Rebuilding a log holds every signal of the directory in memory. In the end-to-end runs, 163 MB of signals peaked at 7.6 GB ([PLT-1488](https://linear.app/metrevals/issue/PLT-1488)).
+- A stream that loses its last signals has no hole in `sequence`, so the loss is not detected ([PLT-1488](https://linear.app/metrevals/issue/PLT-1488)).
 - `signals_from_log` reads `.eval` logs only.
 - NaN or an infinity in a sample's or a message's `metadata` is written as null in the `sample_init` event and in `message` signals; `sample_end` keeps it ([PLT-1488](https://linear.app/metrevals/issue/PLT-1488)).
 - A tool call whose arguments are exactly `{"$numberDouble": "NaN"}` reads back as a number, and the log then fails to rebuild ([PLT-1488](https://linear.app/metrevals/issue/PLT-1488)).
