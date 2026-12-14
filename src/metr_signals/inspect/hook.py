@@ -4,38 +4,23 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
-import datetime
 import logging
 import os
 from collections.abc import Callable, Mapping, Sequence
 from typing import override
 
+from inspect_ai import hooks
 from inspect_ai.event import Event
-from inspect_ai.hooks import (
-    Hooks,
-    RunEnd,
-    RunStart,
-    SampleAttemptEnd,
-    SampleAttemptStart,
-    SampleEnd,
-    TaskEnd,
-    TaskStart,
-    hooks,
-)
 from inspect_ai.log import Transcript, read_eval_log_async, resolve_event_calls, transcript
 
 from metr_signals.exporters import Exporter, open_exporter
-from metr_signals.inspect.produce import InspectSignals, SampleEvents, local_producer, runner_producer
-from metr_signals.signal import Signal
+from metr_signals.inspect.produce import InspectSignals, SampleEvents
+from metr_signals.signal import Producer, Signal
 
 logger = logging.getLogger(__name__)
 
 TO_ENV = "METR_SIGNALS_TO"
 JOB_ENV = "METR_SIGNALS_JOB"
-
-
-def _now() -> datetime.datetime:
-    return datetime.datetime.now(datetime.UTC)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -49,13 +34,13 @@ class _Sample:
 
 @dataclasses.dataclass
 class _Run:
-    signals: InspectSignals
+    producer: Producer
     exporter: Exporter | None
     """None when there is no exporter for the address in METR_SIGNALS_TO."""
     transform_event: Callable[[Event, bool], Event] | None = None
     failed_signal_count: int = 0
     sample_by_uuid: dict[str, _Sample] = dataclasses.field(default_factory=dict[str, _Sample])
-    log_images_by_eval_id: dict[str, bool] = dataclasses.field(default_factory=dict[str, bool])
+    signals: dict[str, InspectSignals] = dataclasses.field(default_factory=dict[str, InspectSignals])
 
     def export(self, signals: Sequence[Signal]) -> None:
         if self.exporter is None:
@@ -77,8 +62,7 @@ class _Run:
         if subscribed is not None and subscribed.transcript is sample_transcript:
             return
         # Message indexes run on across a sample's attempts, so a later attempt uses the sample's first `SampleEvents`.
-        log_images = self.log_images_by_eval_id[eval_id]
-        events = subscribed.events if subscribed else SampleEvents(self.signals, sample_uuid, log_images)
+        events = subscribed.events if subscribed else SampleEvents(self.signals[eval_id], sample_uuid)
 
         def on_event(event: Event, attachments: Mapping[str, str], *, live: bool = True) -> None:
             # Inspect hands over a model call as it stores it: each long string is a reference into `attachments`.
@@ -94,8 +78,8 @@ class _Run:
         self.sample_by_uuid[sample_uuid] = _Sample(events, sample_transcript, unsubscribe)
 
 
-@hooks(name="signals", description="Write Inspect's events as signals when METR_SIGNALS_TO is set.")
-class SignalHooks(Hooks):
+@hooks.hooks(name="signals", description="Write Inspect's events as signals when METR_SIGNALS_TO is set.")
+class SignalHooks(hooks.Hooks):
     def __init__(
         self,
         exporter_factory: Callable[[], Exporter] | None = None,
@@ -119,9 +103,10 @@ class SignalHooks(Hooks):
         return False
 
     @override
-    async def on_run_start(self, data: RunStart) -> None:
+    async def on_run_start(self, data: hooks.RunStart) -> None:
         job = self._job if self._job is not None else os.environ.get(JOB_ENV)
-        producer = runner_producer(job, data.run_id) if job else local_producer(data.run_id)
+        prefix = f"/runner/{job}" if job else "/inspect"
+        producer = Producer(f"{prefix}/{data.run_id}", job or None)
         try:
             exporter = (
                 self._exporter_factory() if self._exporter_factory is not None else open_exporter(os.environ[TO_ENV])
@@ -129,10 +114,10 @@ class SignalHooks(Hooks):
         except NotImplementedError as error:
             logger.error("signals are not being written: %s", error)
             exporter = None
-        self._run_by_id[data.run_id] = _Run(InspectSignals(producer), exporter, self._transform_event)
+        self._run_by_id[data.run_id] = _Run(producer, exporter, self._transform_event)
 
     @override
-    async def on_run_end(self, data: RunEnd) -> None:
+    async def on_run_end(self, data: hooks.RunEnd) -> None:
         run = self._run_by_id.pop(data.run_id)
         if run.exporter is not None:
             await asyncio.to_thread(run.exporter.shutdown)
@@ -140,34 +125,35 @@ class SignalHooks(Hooks):
             logger.error("%d signal(s) of this run were never written", run.failed_signal_count)
 
     @override
-    async def on_task_start(self, data: TaskStart) -> None:
+    async def on_task_start(self, data: hooks.TaskStart) -> None:
         run = self._run_by_id[data.run_id]
-        run.log_images_by_eval_id[data.spec.eval_id] = data.spec.config.log_images is not False
-        run.export([run.signals.task_start(data)])
+        signals = InspectSignals(run.producer, log_images=data.spec.config.log_images is not False)
+        run.signals[data.eval_id] = signals
+        run.export([signals.task_start(data)])
 
     @override
-    async def on_task_end(self, data: TaskEnd) -> None:
+    async def on_task_end(self, data: hooks.TaskEnd) -> None:
         run = self._run_by_id[data.run_id]
         # Read the header from the log file. After `eval()`, `data.log.reductions` is a lazy list,
         # and reading it loads every sample on this event loop without awaiting.
         header = await read_eval_log_async(data.log.location, header_only=True)
-        run.export([run.signals.task_end(dataclasses.replace(data, log=header))])
+        run.export([run.signals[data.eval_id].task_end(dataclasses.replace(data, log=header))])
 
     @override
-    async def on_sample_attempt_start(self, data: SampleAttemptStart) -> None:
+    async def on_sample_attempt_start(self, data: hooks.SampleAttemptStart) -> None:
         run = self._run_by_id[data.run_id]
-        run.export([run.signals.sample_attempt_start(data, _now())])
+        run.export([run.signals[data.eval_id].sample_attempt(data)])
         # By now Inspect has recorded the init span, `sample_init` and the sandbox setup.
         run.subscribe(data.eval_id, data.sample_id)
 
     @override
-    async def on_sample_attempt_end(self, data: SampleAttemptEnd) -> None:
+    async def on_sample_attempt_end(self, data: hooks.SampleAttemptEnd) -> None:
         run = self._run_by_id[data.run_id]
         run.sample_by_uuid[data.sample_id].unsubscribe()
-        run.export([run.signals.sample_attempt_end(data, _now())])
+        run.export([run.signals[data.eval_id].sample_attempt(data)])
 
     @override
-    async def on_sample_end(self, data: SampleEnd) -> None:
+    async def on_sample_end(self, data: hooks.SampleEnd) -> None:
         run = self._run_by_id[data.run_id]
         # Inspect calls no attempt hook for a sample whose sandbox setup fails. Export its transcript's events here.
         run.subscribe(data.eval_id, data.sample_id)
@@ -177,4 +163,4 @@ class SignalHooks(Hooks):
             # The transcript still has them.
             sample = data.sample.model_copy(update={"timelines": list(transcript().timelines)})
             data = dataclasses.replace(data, sample=sample)
-        run.export([run.signals.sample_end(data)])
+        run.export([run.signals[data.eval_id].sample_end(data)])

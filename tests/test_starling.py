@@ -4,6 +4,7 @@ import datetime
 import json
 import math
 import pathlib
+import threading
 from typing import Any, cast, final, override
 
 import inspect_ai
@@ -32,6 +33,7 @@ class _Publisher:
         self.entries: list[client.Entry] = []
         self.stopped: dict[str, str] = {}
         self.dropped = 0
+        self.flush_threads: list[int] = []
 
     def put(self, entry: client.Entry) -> client.Receipt:
         self.entries.append(entry)
@@ -41,6 +43,7 @@ class _Publisher:
 
     def flush(self, timeout: float = 30.0) -> bool:
         del timeout
+        self.flush_threads.append(threading.get_ident())
         return not self.stopped
 
 
@@ -52,8 +55,10 @@ def _exporter() -> tuple[starling.StarlingExporter, _Publisher]:
 @pytest.mark.parametrize("log_images", [False, True])
 @pytest.mark.parametrize("replay", [False, True])
 def test_real_inspect_producer_preserves_context_and_binding(
-    tmp_path: pathlib.Path, log_images: bool, replay: bool
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, log_images: bool, replay: bool
 ) -> None:
+    monkeypatch.delenv("METR_SIGNALS_TO", raising=False)
+    monkeypatch.setenv("METR_SIGNALS_JOB", "overridden-job")
     exporter, publisher = _exporter()
     image = "data:image/png;base64,AAAA"
     user = inspect_ai.model.ChatMessageUser(content=[inspect_ai.model.ContentImage(image=image)])
@@ -113,6 +118,10 @@ def test_real_inspect_producer_preserves_context_and_binding(
                 del registry[key]
 
     assert log.status == "success", log.error
+    assert publisher.flush_threads and threading.get_ident() not in publisher.flush_threads
+    assert all(
+        entry.metadata["job"] == JOB and entry.source.startswith(f"/runner/{JOB}/") for entry in publisher.entries
+    )
     records = [(entry, json.loads(cast(bytes, entry.entry["Data"]))) for entry in publisher.entries]
     models = [
         (entry, body)

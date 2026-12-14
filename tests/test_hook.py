@@ -2,27 +2,22 @@ import logging
 import os
 import subprocess
 import sys
-import threading
 import time
+from collections import Counter
 from pathlib import Path
-from typing import override
 
-import inspect_ai._util.registry as inspect_registry
 import pytest
 from inspect_ai import Task, eval_set
 from inspect_ai import eval as inspect_eval
 from inspect_ai.dataset import Sample
-from inspect_ai.event import Event, ModelEvent
-from inspect_ai.hooks import hooks
 from inspect_ai.log import EvalLog, read_eval_log, read_eval_log_sample_summaries, write_eval_log
 from inspect_ai.model import get_model
 from inspect_ai.solver import generate
 
-from metr_signals import DirectoryExporter, read_signals
+from metr_signals import Producer, read_signals
 from metr_signals.inspect import log_from_signals
 from metr_signals.inspect.compare import compare_logs
-from metr_signals.inspect.hook import SignalHooks
-from metr_signals.inspect.produce import name_of
+from metr_signals.inspect.produce import InspectSignals, SampleEvents, name_of
 from tests import tasks
 
 
@@ -56,6 +51,15 @@ def test_a_live_runs_signals_rebuild_its_log(
 
     signals = read_signals(live)
     assert log.status == "success" and signals_rebuild_log(live, log, tmp_path)
+    assert not any(";base64," in signal.to_json() for signal in signals)
+    for kind, count in (("model", 3), ("tool", 2)):
+        reports = Counter(s.originid for s in signals if name_of(s) == kind)
+        assert set(reports.values()) == {count}
+        # Inspect can also report the same pending event again while a call streams.
+        event = next(e for sample in log.samples or [] for e in sample.events if e.event == kind)
+        events = SampleEvents(InspectSignals(Producer("/inspect/reports")), "sample")
+        pending = event.model_copy(update={"pending": True})
+        assert events.signals(pending) and not events.signals(pending)
     assert len(list(live.glob("*.jsonl"))) == 1, "one exporter writes one file for the whole run"
     # The attributes the Signal Stream checks for a runner. EventBridge limits `source` to 128 characters.
     source_prefix = f"/runner/{job}/" if job else "/inspect/"
@@ -68,57 +72,6 @@ def test_a_live_runs_signals_rebuild_its_log(
         position for position, s in enumerate(stream) if position > report_positions[0] and name_of(s) == "sandbox"
     )
     assert (tool.data or {}).get("pending") and report_positions[0] < sandbox_position < report_positions[-1]
-
-
-def test_an_injected_exporter_and_event_transform_rebuild_the_run(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    live, job = tmp_path / "signals", "injected-job"
-    monkeypatch.delenv("METR_SIGNALS_TO", raising=False)
-    monkeypatch.setenv("METR_SIGNALS_JOB", "overridden-job")
-    eval_thread = threading.get_ident()
-    shutdown_threads: list[int] = []
-
-    class RecordingDirectoryExporter(DirectoryExporter):
-        @override
-        def shutdown(self) -> None:
-            shutdown_threads.append(threading.get_ident())
-
-    def transform(event: Event, live: bool) -> Event:
-        if isinstance(event, ModelEvent) and not event.pending:
-            return event.model_copy(update={"metadata": {**(event.metadata or {}), "injected_image": tasks.PIXEL}})
-        return event
-
-    name = "injected_signals_test"
-
-    @hooks(name=name, description="Injected exporter integration")
-    class InjectedHooks(SignalHooks):
-        def __init__(self) -> None:
-            super().__init__(lambda: RecordingDirectoryExporter(live), job=job, transform_event=transform)
-
-    try:
-        log = tasks.run_scripted_task(tmp_path / "logs")
-    finally:
-        registry = vars(inspect_registry)["_registry"]
-        for key in list(registry):
-            if key.endswith(f"/{name}"):
-                del registry[key]
-
-    signals = read_signals(live)
-    assert log.status == "success" and signals
-    assert all(signal.job == job and signal.source.startswith(f"/runner/{job}/") for signal in signals)
-    assert shutdown_threads and eval_thread not in shutdown_threads
-    rebuilt = log_from_signals(signals)
-    models = [event for sample in rebuilt.samples or [] for event in sample.events if isinstance(event, ModelEvent)]
-    assert models
-    for event in models:
-        assert event.metadata is not None
-        assert event.metadata.pop("injected_image") == "<base64-data-removed>"
-        if not event.metadata:
-            event.metadata = None
-    # The transform annotates a copy; removing that annotation restores the original log exactly.
-    write_eval_log(rebuilt, str(tmp_path / "rebuilt.eval"))
-    assert len(rebuilt.samples or []) == 6 and compare_logs(Path(log.location), tmp_path / "rebuilt.eval") == {}
 
 
 # A directory that cannot be created is logged at the first failed write and at the end of the run.
@@ -149,7 +102,15 @@ def test_a_task_retried_by_eval_set(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     )
 
     assert success and len(logs) == 1 and signals_rebuild_log(live, logs[0], tmp_path)
-    assert [name_of(s) for s in read_signals(live)].count("task_end") == 2
+    records = read_signals(live)
+    assert [name_of(s) for s in records].count("task_end") == 2
+    split = max(i for i, s in enumerate(records) if name_of(s) == "task_start")
+    previous = log_from_signals(records[:split])
+    unfinished = records[:split] + [s for s in records[split:] if name_of(s) != "task_end"]
+    assert log_from_signals(unfinished).model_dump_json() == previous.model_dump_json()
+    # The converted files may arrive in either order.
+    swapped = records[split:] + records[:split]
+    assert log_from_signals(swapped).model_dump_json() == log_from_signals(records).model_dump_json()
 
 
 def test_a_run_killed_in_the_middle_of_a_sample_and_started_again(tmp_path: Path) -> None:

@@ -2,6 +2,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from zipfile import ZipFile
 
 from inspect_ai.log import read_eval_log, write_eval_log
 
@@ -18,12 +19,20 @@ def test_check_fails_a_log_that_differs_or_cannot_be_converted(scripted_log: Pat
         for event in sample.events:
             event.uuid = None
     write_eval_log(log, str(old_log))
-    check = [str(Path(sys.executable).parent / "metr-signals"), "check", str(scripted_log)]
+    missing, empty = tmp_path / "missing.eval", tmp_path / "empty.eval"
+    ZipFile(empty, "w").close()
+    with ZipFile(scripted_log) as source, ZipFile(missing, "w") as output:
+        for name in source.namelist():
+            if name != f"samples/{samples[0].id}_epoch_{samples[0].epoch}.json":
+                output.writestr(name, source.read(name))
 
-    assert subprocess.run(check, capture_output=True, check=False).returncode == 0
-    all_three = subprocess.run([*check, str(literal_log), str(old_log)], capture_output=True, text=True, check=False)
-    good, literal, old = (json.loads(line) for line in all_three.stdout.splitlines())
-    assert all_three.returncode == 1
+    check = [Path(sys.executable).parent / "metr-signals", "check"]
+    subprocess.run([*check, scripted_log], check=True)
+    logs = [empty, missing, literal_log, old_log, scripted_log]
+    result = subprocess.run([*check, *logs], capture_output=True, check=False)
+    bad, partial, literal, old, good = map(json.loads, result.stdout.splitlines())
+    assert result.returncode == 1 and bad["file"] == empty.name and bad["error"]
+    assert (partial["samples"], partial["failed_samples"]) == (6, 1) and partial["errors"]
     assert (good["samples"], good["differing_samples"], good["failed_samples"]) == (6, 0, 0)
     assert good["header_differing_paths"] == {} and literal["differing_paths"] == {"/metadata/x": 1}
     assert old["failed_samples"] == 6 and next(iter(old["errors"])).startswith("ValueError: an event has no uuid")
