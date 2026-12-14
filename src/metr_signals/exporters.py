@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import dataclasses
 import datetime
-import json
 import logging
 import uuid
 from collections.abc import Sequence
@@ -46,16 +45,24 @@ class DirectoryExporter:
         self.path: Path = Path(directory) / f"{started}-{uuid.uuid4().hex[:8]}.jsonl"
 
     def export(self, signals: Sequence[Signal]) -> list[Failure]:
-        # The newline comes before each signal, so a line that a failed write cut short ends before the next signal.
-        lines = "".join("\n" + signal.to_json() for signal in signals).encode()
+        failures: dict[int, Failure] = {}
+        lines: list[str] = []
+        for index, signal in enumerate(signals):
+            try:
+                # A leading newline ends any partial record left by a failed write.
+                lines.append("\n" + signal.to_json())
+            except (TypeError, ValueError) as error:
+                failures[index] = Failure(signal, retriable=False, reason=str(error))
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            # Opened for each export: a file kept open keeps the bytes of a failed write and writes them later.
-            with self.path.open("ab") as file:
-                file.write(lines)
+            with self.path.open("a", encoding="ascii") as file:
+                file.writelines(lines)
         except OSError as error:
-            return [Failure(signal, retriable=True, reason=str(error)) for signal in signals]
-        return []
+            return [
+                failures.get(index) or Failure(signal, retriable=True, reason=str(error))
+                for index, signal in enumerate(signals)
+            ]
+        return list(failures.values())
 
     def shutdown(self) -> None: ...
 
@@ -67,18 +74,14 @@ def _local_directory(address: str | Path) -> Path:
 
 
 def open_exporter(address: str) -> Exporter:
-    """Return the exporter for `address`, a directory path.
-
-    Raise `NotImplementedError` for a URL. The exporter for the Signal Stream is
-    https://linear.app/metrevals/issue/PLT-1487.
-    """
+    """Open a directory exporter. URLs raise `NotImplementedError`."""
     return DirectoryExporter(_local_directory(address))
 
 
 def read_signals(address: str | Path) -> list[Signal]:
     """Return the signals in a local directory, ordered by file name, then by line.
 
-    Skip a line that is not JSON, with a warning: a killed exporter leaves its last line truncated.
+    Skip invalid records with a warning: a killed exporter can leave a damaged last line.
     """
     signals: list[Signal] = []
     for path in sorted(_local_directory(address).glob("*.jsonl")):
@@ -87,8 +90,8 @@ def read_signals(address: str | Path) -> list[Signal]:
             for line in filter(bytes.strip, file):
                 try:
                     signals.append(Signal.from_json(line))
-                except json.JSONDecodeError:
+                except ValueError:
                     skipped_count += 1
         if skipped_count:
-            logger.warning("%s: skipped %d line(s) that are not JSON", path, skipped_count)
+            logger.warning("%s: skipped %d invalid signal(s)", path, skipped_count)
     return signals
