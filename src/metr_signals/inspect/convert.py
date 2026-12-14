@@ -34,7 +34,7 @@ def sample_signals(signals: InspectSignals, spec: EvalSpec, sample: EvalSample) 
 
 
 def signals_from_log(path: str | Path) -> Iterator[Signal]:
-    """Yield the signals of a finished `.eval` log: the task's start, each sample's events and end, the task's end."""
+    """Yield a finished log in order. If conversion fails, earlier signals have already been yielded."""
     header = log_header(path)
     spec = header.eval
     signals = InspectSignals(log_producer(spec.eval_id))

@@ -155,11 +155,11 @@ class SampleEvents:
 
     def signals(self, event: Event) -> list[Signal]:
         """Return the signals for an event: its new messages, then the event."""
+        if event.uuid is None:
+            raise ValueError("an event has no uuid: the log was written before Inspect 0.3.113")
         out: list[Signal] = []
         if isinstance(event, ModelEvent):
             event = self._condense(event, out)
-        if event.uuid is None:
-            raise ValueError("an event has no uuid: the log was written before Inspect 0.3.113")
         data = jsonable(event)
         # `originid` is Inspect's id for the event.
         out.append(self._signals.signal(event.event, self._subject, event.timestamp, data, originid=event.uuid))
