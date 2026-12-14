@@ -96,11 +96,11 @@ def scripted_task(message_limit: int) -> Task:
     in the sandbox, a sample that fails once and is retried, a sample that makes 40 tool calls unless
     its message limit stops it, a NaN score, a custom timeline, and two epochs with two reducers.
     """
-    question = ChatMessageUser(content=[ContentText(text="add 2 and 3"), ContentImage(image=PIXEL)])
+    question = ChatMessageUser(content=[ContentText(text="add 20 and 22"), ContentImage(image=PIXEL)])
     return Task(
         dataset=[
-            Sample(id="k1", input=[question], target="5", files={"notes.txt": "hello"}),
-            Sample(id="k2", input="add 20 and 22", target="42"),
+            Sample(id="k1", input="add 2 and 3", target="5", files={"notes.txt": "hello"}),
+            Sample(id="k2", input=[question], target="42"),
             Sample(id="k3", input="add 1 and 1 forever", target="2"),
         ],
         solver=[system_message(SYSTEM), use_tools(add()), generate(), model_timeline()],

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
 from collections.abc import Iterable, Iterator
 from pathlib import Path
 
@@ -53,7 +54,7 @@ def sample_signals(signals: InspectSignals, spec: EvalSpec, sample: EvalSample) 
 
 
 def signals_from_log(path: str | Path) -> Iterator[Signal]:
-    """Yield the signals of a finished `.eval` log: the task's start, each sample's events and end, the task's end."""
+    """Yield a finished log in order. If conversion fails, earlier signals have already been yielded."""
     header = log_header(path)
     spec = header.eval
     signals = InspectSignals(log_producer(spec.eval_id))
@@ -106,18 +107,44 @@ def final_events(signals: list[Signal]) -> list[Event]:
 def logs_from_signals(signals: Iterable[Signal]) -> list[EvalLog]:
     """Return the log of every task among these signals that has ended, in the order the tasks started.
 
-    Raise `ValueError` if a stream that a log is rebuilt from has a hole.
+    Keep the latest sample per id and epoch through the last completed eval, including samples
+    recovered from earlier interrupted runs. Raise `ValueError` on a gap in a required stream.
     """
-    stream_by_subject: dict[str, list[Signal]] = {}
+    tasks: dict[str, list[Signal]] = defaultdict(list)
+    samples: dict[str, list[Signal]] = defaultdict(list)
+    by_eval: dict[str, list[list[Signal]]] = defaultdict(list)
     for signal in signals:
-        if signal.subject is not None:
-            stream_by_subject.setdefault(signal.subject, []).append(signal)
-    tasks = [stream for subject, stream in stream_by_subject.items() if subject.startswith("task/")]
-    ended_by_eval_id: dict[str, list[list[Signal]]] = {}
-    for stream in stream_by_subject.values():
-        for end in parse_data(stream, "sample_end", _SampleEnd):
-            ended_by_eval_id.setdefault(end.eval_id, []).append(stream)
-    return [_task_log(task, ended_by_eval_id) for task in tasks if parse_data(task, "task_end", hooks.TaskEnd)]
+        if signal.subject and signal.subject.startswith("task/"):
+            tasks[signal.subject].append(signal)
+        elif signal.subject:
+            # A retry's converted log can repeat a sample UUID under a new source.
+            stream = samples[signal.source]
+            stream.append(signal)
+            if name_of(signal) == "sample_end":
+                by_eval[_SampleEnd.model_validate(signal.data).eval_id].append(stream)
+
+    logs: list[EvalLog] = []
+    for task in tasks.values():
+        completed = {end.eval_id: end.log for end in parse_data(task, "task_end", hooks.TaskEnd)}
+        if not completed:
+            continue
+        _validate_sequences(task)
+        # Inspect orders retries by creation time, even when they finish in the same second.
+        task.sort(key=lambda signal: (signal.time, signal.sequence))
+        starts = parse_data(task, "task_start", hooks.TaskStart)
+        while starts and starts[-1].eval_id not in completed:
+            starts.pop()
+        if not starts:
+            raise ValueError("no completed eval has a matching task_start")
+        log = completed[starts[-1].eval_id]
+        latest: dict[tuple[int | str, int], EvalSample] = {}
+        for start in starts:
+            for stream in by_eval[start.eval_id]:
+                sample = sample_from_signals(stream)
+                latest[(sample.id, sample.epoch)] = sample
+        log.samples = list(latest.values())
+        logs.append(log)
+    return logs
 
 
 def log_from_signals(signals: Iterable[Signal]) -> EvalLog:
@@ -126,13 +153,6 @@ def log_from_signals(signals: Iterable[Signal]) -> EvalLog:
     if len(logs) != 1:
         raise ValueError(f"signals of {len(logs)} tasks that ended; logs_from_signals rebuilds each of them")
     return logs[0]
-
-
-def _task_log(task: list[Signal], ended_by_eval_id: dict[str, list[list[Signal]]]) -> EvalLog:
-    _validate_sequences(task)
-    log = parse_data(task, "task_end", hooks.TaskEnd)[-1].log
-    log.samples = [sample_from_signals(stream) for stream in ended_by_eval_id.get(log.eval.eval_id, [])]
-    return log
 
 
 def sample_from_signals(stream: list[Signal]) -> EvalSample:
