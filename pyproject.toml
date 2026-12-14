@@ -4,7 +4,7 @@ version = "0.0.1"
 description = "CloudEvents signals, exporters for them, and an Inspect hook that produces them."
 readme = "README.md"
 requires-python = ">=3.13"
-dependencies = ["pydantic>=2.9"]
+dependencies = ["inspect-ai>=0.3.292", "pydantic>=2.9"]
 
 [dependency-groups]
 dev = ["pytest>=8", "ruff>=0.8", "basedpyright>=1.20", "datamodel-code-generator[ruff]>=0.100"]
@@ -15,6 +15,11 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/metr_signals"]
+
+# The Inspect build Hawk pins (hawk/pyproject.toml) plus METR/inspect_ai#60, which makes public what
+# this package needs: Transcript.subscribe_store(), the message pool indexes and resolve_event_calls.
+[tool.uv.sources]
+inspect-ai = { git = "https://github.com/METR/inspect_ai", rev = "67e16d86f8ab4673504dbc39c439cb7d677bdaa8" }
 
 [tool.datamodel-codegen]
 input = "src/metr_signals/signal.openapi.yaml"
@@ -39,6 +44,10 @@ ignore = ["src/metr_signals/_signal_model.py"]
 reportAny = false
 reportExplicitAny = false
 reportUnusedCallResult = false
+
+[[tool.basedpyright.executionEnvironments]]
+root = "tests"
+reportUnknownVariableType = false
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
