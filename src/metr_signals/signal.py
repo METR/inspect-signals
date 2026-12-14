@@ -5,25 +5,31 @@ from __future__ import annotations
 import json
 import math
 import uuid
-from collections import defaultdict
+from collections import Counter
+from dataclasses import dataclass, field
 
-from pydantic import AwareDatetime, JsonValue
+from pydantic import AwareDatetime, FiniteFloat, JsonValue, TypeAdapter
 from pydantic_core import to_jsonable_python
 
 from metr_signals._signal_model import Signal as _GeneratedSignal
 
-_DEFAULT_COMPARTMENT = "default"
+_finite_float = TypeAdapter(FiniteFloat).validate_python
 _NUMBER_DOUBLE = "$numberDouble"
 _NON_FINITE = {"NaN": math.nan, "Infinity": math.inf, "-Infinity": -math.inf}
 
 
-def _encode_non_finite(value: JsonValue) -> JsonValue:
+def _encode_non_finite(value: JsonValue | dict[object, JsonValue]) -> JsonValue:
     """Return `value` with NaN and the infinities replaced by `{"$numberDouble": "NaN"}`, MongoDB Extended JSON's form."""
     if isinstance(value, float) and not math.isfinite(value):
         return {_NUMBER_DOUBLE: "NaN" if math.isnan(value) else "Infinity" if value > 0 else "-Infinity"}
     if isinstance(value, dict):
-        return {key: _encode_non_finite(item) for key, item in value.items()}
-    if isinstance(value, list):
+        encoded: dict[str, JsonValue] = {}
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise TypeError("JSON object keys must be strings")
+            encoded[key] = _encode_non_finite(item)
+        return encoded
+    if isinstance(value, (list, tuple)):
         return [_encode_non_finite(item) for item in value]
     return value
 
@@ -50,9 +56,12 @@ class Signal(_GeneratedSignal):
     @classmethod
     def from_json(cls, line: str | bytes) -> Signal:
         # `json.loads` accepts the escape of a lone surrogate. pydantic's JSON parser rejects it.
-        return cls.model_validate(json.loads(line, object_hook=_decode_non_finite))
+        return cls.model_validate(
+            json.loads(line, object_hook=_decode_non_finite, parse_constant=_finite_float, parse_float=_finite_float)
+        )
 
 
+@dataclass
 class Producer:
     """Create signals for one producer, numbering them from 1 within each `source`.
 
@@ -61,10 +70,9 @@ class Producer:
     the Hawk job the signals belong to, if any.
     """
 
-    def __init__(self, source_prefix: str, job: str | None = None) -> None:
-        self.source_prefix: str = source_prefix
-        self.job: str | None = job
-        self._count_by_source: defaultdict[str, int] = defaultdict(int)
+    source_prefix: str
+    job: str | None = None
+    _count_by_source: Counter[str] = field(default_factory=Counter[str], init=False)
 
     def signal(
         self,
@@ -79,9 +87,9 @@ class Producer:
     ) -> Signal:
         """Return the next signal of the stream `<source_prefix>/<stream>`."""
         source = f"{self.source_prefix}/{stream}"
-        self._count_by_source[source] += 1
-        sequence = f"{self._count_by_source[source]:010d}"
-        return Signal(
+        number = self._count_by_source[source] + 1
+        sequence = f"{number:010d}"
+        signal = Signal(
             specversion="1.0",
             # The id is derived from source and sequence, so a signal written twice has one id.
             id=uuid.uuid5(uuid.NAMESPACE_URL, f"{source}#{sequence}"),
@@ -89,10 +97,12 @@ class Producer:
             sequence=sequence,
             type=type,
             time=time,
-            compartment=_DEFAULT_COMPARTMENT,
+            compartment="default",
             dataschema=dataschema,
             subject=subject,
             job=self.job,
             originid=originid,
             data=data,
         )
+        self._count_by_source[source] = number
+        return signal
