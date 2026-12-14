@@ -2,20 +2,26 @@ import logging
 import os
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
+from typing import override
 
+import inspect_ai._util.registry as inspect_registry
 import pytest
 from inspect_ai import Task, eval_set
 from inspect_ai import eval as inspect_eval
 from inspect_ai.dataset import Sample
+from inspect_ai.event import Event, ModelEvent
+from inspect_ai.hooks import hooks
 from inspect_ai.log import EvalLog, read_eval_log, read_eval_log_sample_summaries, write_eval_log
 from inspect_ai.model import get_model
 from inspect_ai.solver import generate
 
-from metr_signals import read_signals
+from metr_signals import DirectoryExporter, read_signals
 from metr_signals.inspect import log_from_signals
 from metr_signals.inspect.compare import compare_logs
+from metr_signals.inspect.hook import SignalHooks
 from metr_signals.inspect.produce import name_of
 from tests import tasks
 
@@ -62,6 +68,57 @@ def test_a_live_runs_signals_rebuild_its_log(
         position for position, s in enumerate(stream) if position > report_positions[0] and name_of(s) == "sandbox"
     )
     assert (tool.data or {}).get("pending") and report_positions[0] < sandbox_position < report_positions[-1]
+
+
+def test_an_injected_exporter_and_event_transform_rebuild_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    live, job = tmp_path / "signals", "injected-job"
+    monkeypatch.delenv("METR_SIGNALS_TO", raising=False)
+    monkeypatch.setenv("METR_SIGNALS_JOB", "overridden-job")
+    eval_thread = threading.get_ident()
+    shutdown_threads: list[int] = []
+
+    class RecordingDirectoryExporter(DirectoryExporter):
+        @override
+        def shutdown(self) -> None:
+            shutdown_threads.append(threading.get_ident())
+
+    def transform(event: Event) -> Event:
+        if isinstance(event, ModelEvent) and not event.pending:
+            return event.model_copy(update={"metadata": {**(event.metadata or {}), "injected_image": tasks.PIXEL}})
+        return event
+
+    name = "injected_signals_test"
+
+    @hooks(name=name, description="Injected exporter integration")
+    class InjectedHooks(SignalHooks):
+        def __init__(self) -> None:
+            super().__init__(lambda: RecordingDirectoryExporter(live), job=job, transform_event=transform)
+
+    try:
+        log = tasks.run_scripted_task(tmp_path / "logs")
+    finally:
+        registry = vars(inspect_registry)["_registry"]
+        for key in list(registry):
+            if key.endswith(f"/{name}"):
+                del registry[key]
+
+    signals = read_signals(live)
+    assert log.status == "success" and signals
+    assert all(signal.job == job and signal.source.startswith(f"/runner/{job}/") for signal in signals)
+    assert shutdown_threads and eval_thread not in shutdown_threads
+    rebuilt = log_from_signals(signals)
+    models = [event for sample in rebuilt.samples or [] for event in sample.events if isinstance(event, ModelEvent)]
+    assert models
+    for event in models:
+        assert event.metadata is not None
+        assert event.metadata.pop("injected_image") == "<base64-data-removed>"
+        if not event.metadata:
+            event.metadata = None
+    # The transform annotates a copy; removing that annotation restores the original log exactly.
+    write_eval_log(rebuilt, str(tmp_path / "rebuilt.eval"))
+    assert len(rebuilt.samples or []) == 6 and compare_logs(Path(log.location), tmp_path / "rebuilt.eval") == {}
 
 
 # A directory that cannot be created is logged at the first failed write and at the end of the run.

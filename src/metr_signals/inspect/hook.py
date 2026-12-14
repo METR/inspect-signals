@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import datetime
 import logging
@@ -51,6 +52,7 @@ class _Run:
     signals: InspectSignals
     exporter: Exporter | None
     """None when there is no exporter for the address in METR_SIGNALS_TO."""
+    transform_event: Callable[[Event], Event] | None = None
     failed_signal_count: int = 0
     sample_by_uuid: dict[str, _Sample] = dataclasses.field(default_factory=dict[str, _Sample])
     log_images_by_eval_id: dict[str, bool] = dataclasses.field(default_factory=dict[str, bool])
@@ -81,6 +83,8 @@ class _Run:
         def on_event(event: Event, attachments: Mapping[str, str]) -> None:
             # Inspect hands over a model call as it stores it: each long string is a reference into `attachments`.
             [resolved] = resolve_event_calls([event], attachments)
+            if self.transform_event is not None:
+                resolved = self.transform_event(resolved)
             self.export(events.signals(resolved))
 
         for event in sample_transcript.events:
@@ -91,12 +95,21 @@ class _Run:
 
 @hooks(name="signals", description="Write Inspect's events as signals when METR_SIGNALS_TO is set.")
 class SignalHooks(Hooks):
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        exporter_factory: Callable[[], Exporter] | None = None,
+        *,
+        job: str | None = None,
+        transform_event: Callable[[Event], Event] | None = None,
+    ) -> None:
+        self._exporter_factory: Callable[[], Exporter] | None = exporter_factory
+        self._job: str | None = job
+        self._transform_event: Callable[[Event], Event] | None = transform_event
         self._run_by_id: dict[str, _Run] = {}
 
     @override
     def enabled(self) -> bool:
-        return bool(os.environ.get(TO_ENV))
+        return self._exporter_factory is not None or bool(os.environ.get(TO_ENV))
 
     @override
     def needs_full_sample(self) -> bool:
@@ -105,20 +118,22 @@ class SignalHooks(Hooks):
 
     @override
     async def on_run_start(self, data: RunStart) -> None:
-        job = os.environ.get(JOB_ENV)
+        job = self._job if self._job is not None else os.environ.get(JOB_ENV)
         producer = runner_producer(job, data.run_id) if job else local_producer(data.run_id)
         try:
-            exporter = open_exporter(os.environ[TO_ENV])
+            exporter = (
+                self._exporter_factory() if self._exporter_factory is not None else open_exporter(os.environ[TO_ENV])
+            )
         except NotImplementedError as error:
             logger.error("signals are not being written: %s", error)
             exporter = None
-        self._run_by_id[data.run_id] = _Run(InspectSignals(producer), exporter)
+        self._run_by_id[data.run_id] = _Run(InspectSignals(producer), exporter, self._transform_event)
 
     @override
     async def on_run_end(self, data: RunEnd) -> None:
         run = self._run_by_id.pop(data.run_id)
         if run.exporter is not None:
-            run.exporter.shutdown()
+            await asyncio.to_thread(run.exporter.shutdown)
         if run.failed_signal_count:
             logger.error("%d signal(s) of this run were never written", run.failed_signal_count)
 
