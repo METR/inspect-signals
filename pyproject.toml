@@ -9,8 +9,20 @@ dependencies = ["inspect-ai>=0.3.292", "pydantic>=2.9", "click>=8.1", "jsonpatch
 [project.scripts]
 metr-signals = "metr_signals.inspect.cli:main"
 
+[project.entry-points.inspect_ai]
+metr_signals = "metr_signals.inspect._registry"
+
+[project.optional-dependencies]
+starling = [
+    "hawk @ git+https://github.com/METR/hawk@9b42f62bbd7ba7a3cadc4555b4da35e24c65f6f3#subdirectory=hawk",
+    "boto3>=1.40.61",
+]
+
 [dependency-groups]
-dev = ["pytest>=8", "ruff>=0.8", "basedpyright>=1.20", "datamodel-code-generator[ruff]>=0.100"]
+dev = [
+    "pytest>=8", "ruff>=0.8", "basedpyright>=1.20", "datamodel-code-generator[ruff]>=0.100",
+    "metr-signals[starling]", "types-boto3[dynamodb,eventbridgev2,s3]>=1.40.61",
+]
 
 [build-system]
 requires = ["hatchling"]
@@ -18,6 +30,9 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/metr_signals"]
+
+[tool.hatch.metadata]
+allow-direct-references = true
 
 # The Inspect build Hawk pins (hawk/pyproject.toml) plus METR/inspect_ai#60, which makes public what
 # this package needs: Transcript.subscribe_store(), the message pool indexes and resolve_event_calls.

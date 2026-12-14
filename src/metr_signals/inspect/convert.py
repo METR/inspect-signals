@@ -23,6 +23,7 @@ from metr_signals.inspect.produce import CallMessage, InspectSignals, Message, S
 from metr_signals.signal import Signal
 
 _EVENT_LIST = pydantic.TypeAdapter(list[Event])
+_ATTEMPT_END = pydantic.TypeAdapter(hooks.SampleAttemptEnd)
 
 
 class _SampleEnd(pydantic.BaseModel):
@@ -93,15 +94,20 @@ def final_events(signals: list[Signal]) -> list[Event]:
     """
     _validate_sequences(signals)
     signals = sorted(signals, key=lambda signal: signal.sequence)
-    # Only an event's signals have `originid`, Inspect's id for the event.
-    data_by_event_uuid = {signal.originid: signal.data for signal in signals if signal.originid is not None}
+    # A retry resets the events, but message indexes span all attempts.
+    events: dict[str, object] = {}
+    for signal in signals:
+        if signal.originid is not None:
+            events[signal.originid] = signal.data
+        elif name_of(signal) == "sample_attempt_end" and _ATTEMPT_END.validate_python(signal.data).will_retry:
+            events.clear()
     message_by_index = {data.index: data.message for data in parse_data(signals, "message", Message)}
     call_message_by_index = {data.index: data.message for data in parse_data(signals, "call_message", CallMessage)}
     pools = EventsData(
         messages=[message_by_index[index] for index in range(len(message_by_index))],
         calls=[call_message_by_index[index] for index in range(len(call_message_by_index))],
     )
-    return expand_events(_EVENT_LIST.validate_python(list(data_by_event_uuid.values())), pools)
+    return expand_events(_EVENT_LIST.validate_python(list(events.values())), pools)
 
 
 def logs_from_signals(signals: Iterable[Signal]) -> list[EvalLog]:
