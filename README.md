@@ -73,7 +73,7 @@ metr-signals check <log.eval> [<log.eval> ...]
 
 ## Limits
 
-- The only exporter writes to a local directory. An exporter for the Signal Stream, retries, moving large data to storage and holding a run are [PLT-1487](https://linear.app/metrevals/issue/PLT-1487). Until then a failed write loses the signal.
+- In a Hawk job configured with `STARLING_BUS_ARN`, the package registers its Starling exporter automatically. It uses Hawk's publisher for ordered sends, bounded retries and S3 offload; `log_images` applies before export. The package stays private and is installed through the job's authenticated package installer. Outside Hawk, the directory exporter uses `METR_SIGNALS_TO` as before. Holding a run after delivery fails remains [PLT-1487](https://linear.app/metrevals/issue/PLT-1487).
 - Rebuilding a log holds every signal of the directory in memory. In the end-to-end runs, 163 MB of signals peaked at 7.6 GB ([PLT-1488](https://linear.app/metrevals/issue/PLT-1488)).
 - A stream that loses its last signals has no hole in `sequence`, so the loss is not detected ([PLT-1488](https://linear.app/metrevals/issue/PLT-1488)). A run killed between Inspect logging a sample and calling the sample's end hook loses that sample's `sample_end` this way: two of five killed runs lacked one sample.
 - An event still in progress when its attempt ends keeps the `data` of its first signal ([PLT-1488](https://linear.app/metrevals/issue/PLT-1488)).
