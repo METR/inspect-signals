@@ -106,8 +106,9 @@ def test_a_task_retried_by_eval_set(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     first, retry = [list(signals_from_log(path)) for path in sorted(Path(log_dir).glob("*.eval"))]
     assert name_of(retry[-1]) == "task_end"
     assert log_from_signals(first + retry[:-1]).model_dump_json() == log_from_signals(first).model_dump_json()
-    for records in (first + retry, retry + first):
-        assert log_from_signals(records).eval.eval_id == logs[0].eval.eval_id
+    rebuilt = log_from_signals(first + retry)
+    assert rebuilt.eval.eval_id == logs[0].eval.eval_id
+    assert log_from_signals(retry + first).model_dump_json() == rebuilt.model_dump_json()
 
 
 def test_a_run_killed_in_the_middle_of_a_sample_and_started_again(tmp_path: Path) -> None:
