@@ -8,7 +8,7 @@ from pathlib import Path
 
 import click
 
-from metr_signals.inspect.check import INPUT_ERRORS, check_log, reason
+from metr_signals.inspect.check import check_log, reason
 
 
 @click.group()
@@ -27,7 +27,7 @@ def check(logs: tuple[str, ...]) -> None:
     for path in logs:
         try:
             report = check_log(path)
-        except INPUT_ERRORS as error:
+        except ValueError as error:
             click.echo(json.dumps({"file": Path(path).name, "error": reason(error)}))
             all_passed = False
             continue

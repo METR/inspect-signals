@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Callable
 from pathlib import Path
-from zipfile import BadZipFile
 
 import pydantic
 from inspect_ai import hooks
@@ -14,9 +14,6 @@ from metr_signals.inspect.compare import differing_paths
 from metr_signals.inspect.convert import log_header, parse_data, sample_from_signals, sample_signals
 from metr_signals.inspect.produce import InspectSignals, jsonable, log_producer
 from metr_signals.signal import Signal
-
-# Inspect looks up archive members by name and samples by index.
-INPUT_ERRORS = (ValueError, LookupError, OSError, BadZipFile)
 
 
 class LogCheck(pydantic.BaseModel):
@@ -48,28 +45,36 @@ def _reparse(signal: Signal) -> Signal:
     return Signal.from_json(signal.to_json())
 
 
+def _read[T, **P](reader: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T:
+    """Inspect exposes errors from each archive format and codec. Normalize only reads."""
+    try:
+        return reader(*args, **kwargs)
+    except Exception as error:
+        raise ValueError(f"Inspect read failed: {reason(error)}") from error
+
+
 def check_log(path: str | Path) -> LogCheck:
     """Convert an `.eval` log to signals and back, one sample at a time, and return what differs.
 
     Raise `ValueError` for any other log format.
     """
-    header = log_header(path)
+    header = _read(log_header, path)
     spec = header.eval
+    summaries = _read(read_eval_log_sample_summaries, path)
     signals = InspectSignals(log_producer(spec.eval_id))
-    check = LogCheck(file=Path(path).name)
+    check = LogCheck(file=Path(path).name, samples=len(summaries))
 
     task_end_data = hooks.TaskEnd(eval_set_id=spec.eval_set_id, run_id=spec.run_id, eval_id=spec.eval_id, log=header)
     task_end = signals.task_end(task_end_data)
     [rebuilt] = parse_data([_reparse(task_end)], "task_end", hooks.TaskEnd)
     check.header_differing_paths = differing_paths(jsonable(header), jsonable(rebuilt.log))
 
-    for summary in read_eval_log_sample_summaries(str(path)):
-        check.samples += 1
+    for summary in summaries:
         try:
-            sample = read_eval_log_sample(str(path), summary.id, summary.epoch, resolve_attachments=True)
+            sample = _read(read_eval_log_sample, path, summary.id, summary.epoch, resolve_attachments=True)
             stream = [_reparse(signal) for signal in sample_signals(signals, spec, sample)]
             paths = differing_paths(jsonable(sample), jsonable(sample_from_signals(stream)))
-        except INPUT_ERRORS as error:
+        except ValueError as error:
             check.failed_samples += 1
             check.errors[reason(error)] += 1
             continue
