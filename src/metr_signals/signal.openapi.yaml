@@ -1,0 +1,64 @@
+openapi: 3.0.3
+info:
+  title: METR signals
+  description: "The signal, as the event spec defines it: https://docs.google.com/document/d/1vBdi5TeEicJO2NdFirj_nPfSA5ME8WIBJi8RZinN8Dk/edit"
+  version: "1.0"
+paths: {}
+components:
+  schemas:
+    Signal:
+      description: A CloudEvents 1.0 event with METR's attributes.
+      type: object
+      required: [specversion, id, source, sequence, type, time, compartment]
+      additionalProperties: true
+      properties:
+        specversion:
+          type: string
+          enum: ["1.0"]
+        id:
+          type: string
+          format: uuid
+          description: This signal, unique everywhere.
+        source:
+          type: string
+          description: The stream it was sent on.
+        sequence:
+          type: string
+          pattern: '^[0-9]{10}$'
+          description: Its number in that stream. Ten digits, because CloudEvents compares it as text.
+        type:
+          type: string
+          pattern: '^org\.metr\.[a-z0-9_]+\.[a-z0-9_]+\.v[0-9]+$'
+          description: The format of data, and its version.
+        time:
+          type: string
+          format: date-time
+          description: When it happened, as an RFC 3339 timestamp.
+        compartment:
+          type: string
+          description: The hard partition it is kept in.
+        dataschema:
+          type: string
+          description: The release of the format that wrote data.
+        subject:
+          type: string
+          description: The thing it concerns.
+        job:
+          type: string
+          description: "The Hawk job: an eval set or task run."
+        originid:
+          type: string
+          description: The relayed system's own id for the event.
+        causationid:
+          type: string
+          description: The id of the signal it answers.
+        dataref:
+          type: string
+          description: Where data is, when it was moved to storage.
+        datasha256:
+          type: string
+          description: The SHA-256 of the data dataref points at.
+        data:
+          type: object
+          additionalProperties: true
+          description: The event itself, in its source's own format.
