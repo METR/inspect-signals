@@ -52,7 +52,7 @@ class _Run:
     signals: InspectSignals
     exporter: Exporter | None
     """None when there is no exporter for the address in METR_SIGNALS_TO."""
-    transform_event: Callable[[Event], Event] | None = None
+    transform_event: Callable[[Event, bool], Event] | None = None
     failed_signal_count: int = 0
     sample_by_uuid: dict[str, _Sample] = dataclasses.field(default_factory=dict[str, _Sample])
     log_images_by_eval_id: dict[str, bool] = dataclasses.field(default_factory=dict[str, bool])
@@ -80,15 +80,16 @@ class _Run:
         log_images = self.log_images_by_eval_id[eval_id]
         events = subscribed.events if subscribed else SampleEvents(self.signals, sample_uuid, log_images)
 
-        def on_event(event: Event, attachments: Mapping[str, str]) -> None:
+        def on_event(event: Event, attachments: Mapping[str, str], *, live: bool = True) -> None:
             # Inspect hands over a model call as it stores it: each long string is a reference into `attachments`.
             [resolved] = resolve_event_calls([event], attachments)
             if self.transform_event is not None:
-                resolved = self.transform_event(resolved)
+                resolved = self.transform_event(resolved, live)
             self.export(events.signals(resolved))
 
         for event in sample_transcript.events:
-            on_event(event, sample_transcript.attachments)
+            # Catch-up runs in this subscriber's context, not the event's originating task.
+            on_event(event, sample_transcript.attachments, live=False)
         unsubscribe = sample_transcript.subscribe_store(on_event)
         self.sample_by_uuid[sample_uuid] = _Sample(events, sample_transcript, unsubscribe)
 
@@ -100,11 +101,12 @@ class SignalHooks(Hooks):
         exporter_factory: Callable[[], Exporter] | None = None,
         *,
         job: str | None = None,
-        transform_event: Callable[[Event], Event] | None = None,
+        transform_event: Callable[[Event, bool], Event] | None = None,
     ) -> None:
+        """Inject export/adaptation; the transform's second argument is False during transcript catch-up."""
         self._exporter_factory: Callable[[], Exporter] | None = exporter_factory
         self._job: str | None = job
-        self._transform_event: Callable[[Event], Event] | None = transform_event
+        self._transform_event: Callable[[Event, bool], Event] | None = transform_event
         self._run_by_id: dict[str, _Run] = {}
 
     @override

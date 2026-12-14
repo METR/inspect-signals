@@ -84,7 +84,7 @@ def test_an_injected_exporter_and_event_transform_rebuild_the_run(
         def shutdown(self) -> None:
             shutdown_threads.append(threading.get_ident())
 
-    def transform(event: Event) -> Event:
+    def transform(event: Event, live: bool) -> Event:
         if isinstance(event, ModelEvent) and not event.pending:
             return event.model_copy(update={"metadata": {**(event.metadata or {}), "injected_image": tasks.PIXEL}})
         return event
