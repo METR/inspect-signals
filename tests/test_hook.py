@@ -15,7 +15,7 @@ from inspect_ai.model import get_model
 from inspect_ai.solver import generate
 
 from metr_signals import Producer, read_signals
-from metr_signals.inspect import log_from_signals
+from metr_signals.inspect import log_from_signals, signals_from_log
 from metr_signals.inspect.compare import compare_logs
 from metr_signals.inspect.produce import InspectSignals, SampleEvents, name_of
 from tests import tasks
@@ -98,19 +98,16 @@ def test_a_task_retried_by_eval_set(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     # Sample k2 fails, which fails the task. `eval_set()` runs the task again under a new eval id,
     # with the samples that did not finish.
     success, logs = eval_set(
-        task, model=model, log_dir=log_dir, display="none", retry_on_error=0, retry_wait=0.1, max_samples=1
+        task, model=model, log_dir=log_dir, display="none", retry_on_error=0, retry_cleanup=False, max_samples=1
     )
 
     assert success and len(logs) == 1 and signals_rebuild_log(live, logs[0], tmp_path)
-    records = read_signals(live)
-    assert [name_of(s) for s in records].count("task_end") == 2
-    split = max(i for i, s in enumerate(records) if name_of(s) == "task_start")
-    previous = log_from_signals(records[:split])
-    unfinished = records[:split] + [s for s in records[split:] if name_of(s) != "task_end"]
-    assert log_from_signals(unfinished).model_dump_json() == previous.model_dump_json()
-    # The converted files may arrive in either order.
-    swapped = records[split:] + records[:split]
-    assert log_from_signals(swapped).model_dump_json() == log_from_signals(records).model_dump_json()
+    # Inspect reuses sample UUIDs when it copies successful samples into the retry's log.
+    first, retry = [list(signals_from_log(path)) for path in sorted(Path(log_dir).glob("*.eval"))]
+    assert name_of(retry[-1]) == "task_end"
+    assert log_from_signals(first + retry[:-1]).model_dump_json() == log_from_signals(first).model_dump_json()
+    for records in (first + retry, retry + first):
+        assert log_from_signals(records).eval.eval_id == logs[0].eval.eval_id
 
 
 def test_a_run_killed_in_the_middle_of_a_sample_and_started_again(tmp_path: Path) -> None:
