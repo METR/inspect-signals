@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import Counter
 from pathlib import Path
+from zipfile import BadZipFile
 
 import pydantic
 from inspect_ai import hooks
@@ -13,6 +14,9 @@ from metr_signals.inspect.compare import differing_paths
 from metr_signals.inspect.convert import log_header, parse_data, sample_from_signals, sample_signals
 from metr_signals.inspect.produce import InspectSignals, jsonable, log_producer
 from metr_signals.signal import Signal
+
+# Inspect looks up archive members by name and samples by index.
+INPUT_ERRORS = (ValueError, LookupError, OSError, BadZipFile)
 
 
 class LogCheck(pydantic.BaseModel):
@@ -65,7 +69,7 @@ def check_log(path: str | Path) -> LogCheck:
             sample = read_eval_log_sample(str(path), summary.id, summary.epoch, resolve_attachments=True)
             stream = [_reparse(signal) for signal in sample_signals(signals, spec, sample)]
             paths = differing_paths(jsonable(sample), jsonable(sample_from_signals(stream)))
-        except ValueError as error:  # includes pydantic's `ValidationError`
+        except INPUT_ERRORS as error:
             check.failed_samples += 1
             check.errors[reason(error)] += 1
             continue
