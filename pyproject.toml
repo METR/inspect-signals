@@ -20,7 +20,7 @@ starling = [
 
 [dependency-groups]
 dev = [
-    "pytest>=8", "ruff>=0.8", "basedpyright>=1.20", "datamodel-code-generator[ruff]>=0.100",
+    "inspect-ai", "pytest>=8", "ruff>=0.8", "basedpyright>=1.20", "datamodel-code-generator[ruff]>=0.100",
     "metr-signals[starling]", "types-boto3[dynamodb,eventbridgev2,s3]>=1.40.61",
 ]
 
@@ -34,10 +34,11 @@ packages = ["src/metr_signals"]
 [tool.hatch.metadata]
 allow-direct-references = true
 
-# The Inspect build Hawk pins (hawk/pyproject.toml) plus METR/inspect_ai#60, which makes public what
-# this package needs: Transcript.subscribe_store(), the message pool indexes and resolve_event_calls.
+# This repository's own environment uses the Inspect build Hawk pins (hawk/pyproject.toml) plus
+# METR/inspect_ai#60. `group` limits the source to the dev group: an install of this package from Git takes
+# Inspect from wherever the installer finds it, so a run that pins a release of Inspect can install both.
 [tool.uv.sources]
-inspect-ai = { git = "https://github.com/METR/inspect_ai", rev = "67e16d86f8ab4673504dbc39c439cb7d677bdaa8" }
+inspect-ai = { git = "https://github.com/METR/inspect_ai", rev = "67e16d86f8ab4673504dbc39c439cb7d677bdaa8", group = "dev" }
 
 [tool.datamodel-codegen]
 input = "src/metr_signals/signal.openapi.yaml"

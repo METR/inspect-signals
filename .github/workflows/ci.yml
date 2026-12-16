@@ -25,6 +25,12 @@ jobs:
             run: uv run basedpyright
           - task: test
             run: uv run pytest -q
+          # Releases of Inspect keep private the names METR's fork exports: the oldest release the package
+          # takes, and a later one.
+          - task: test (inspect-ai 0.3.292)
+            run: uv run --no-project --with-editable '.[starling]' --with pytest --with inspect-ai==0.3.292 pytest -q
+          - task: test (inspect-ai 0.3.297)
+            run: uv run --no-project --with-editable '.[starling]' --with pytest --with inspect-ai==0.3.297 pytest -q
     name: ${{ matrix.task }}
     runs-on: ubuntu-24.04
     steps:
