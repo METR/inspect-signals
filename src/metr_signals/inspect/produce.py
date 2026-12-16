@@ -11,16 +11,12 @@ import inspect_ai
 import pydantic
 from inspect_ai import hooks
 from inspect_ai.event import Event, ModelEvent
-from inspect_ai.log import (
-    CallPoolIndex,
-    MessagePoolIndex,
-    condense_model_event_with_indices,
-    resolve_sample_attachments,
-)
+from inspect_ai.log import resolve_sample_attachments
 from inspect_ai.model import ChatMessage
 from pydantic import JsonValue
 from pydantic_core import to_jsonable_python
 
+from metr_signals.inspect._inspect_names import CallPoolIndex, MessagePoolIndex, condense_model_event_with_indices
 from metr_signals.signal import Producer, Signal
 
 TYPE_PREFIX = "org.metr.inspect."

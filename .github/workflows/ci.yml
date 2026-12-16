@@ -25,6 +25,12 @@ jobs:
             run: uv run basedpyright
           - task: test
             run: uv run pytest -q
+          # Releases of Inspect keep private the names METR's fork exports: the oldest release the package
+          # takes, and a later one. tests/test_starling.py needs Hawk, which brings the fork build.
+          - task: test (inspect-ai 0.3.292)
+            run: uv run --no-project --with-editable . --with pytest --with inspect-ai==0.3.292 pytest -q --ignore=tests/test_starling.py
+          - task: test (inspect-ai 0.3.297)
+            run: uv run --no-project --with-editable . --with pytest --with inspect-ai==0.3.297 pytest -q --ignore=tests/test_starling.py
     name: ${{ matrix.task }}
     runs-on: ubuntu-24.04
     steps:

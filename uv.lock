@@ -1120,6 +1120,7 @@ starling = [
 dev = [
     { name = "basedpyright" },
     { name = "datamodel-code-generator", extra = ["ruff"] },
+    { name = "inspect-ai" },
     { name = "metr-signals", extra = ["starling"] },
     { name = "pytest" },
     { name = "ruff" },
@@ -1131,7 +1132,7 @@ requires-dist = [
     { name = "boto3", marker = "extra == 'starling'", specifier = ">=1.40.61" },
     { name = "click", specifier = ">=8.1" },
     { name = "hawk", marker = "extra == 'starling'", git = "https://github.com/METR/hawk?subdirectory=hawk&rev=9b42f62bbd7ba7a3cadc4555b4da35e24c65f6f3" },
-    { name = "inspect-ai", git = "https://github.com/METR/inspect_ai?rev=67e16d86f8ab4673504dbc39c439cb7d677bdaa8" },
+    { name = "inspect-ai", specifier = ">=0.3.292" },
     { name = "jsonpatch", specifier = ">=1.32" },
     { name = "pydantic", specifier = ">=2.9" },
 ]
@@ -1141,6 +1142,7 @@ provides-extras = ["starling"]
 dev = [
     { name = "basedpyright", specifier = ">=1.20" },
     { name = "datamodel-code-generator", extras = ["ruff"], specifier = ">=0.100" },
+    { name = "inspect-ai", git = "https://github.com/METR/inspect_ai?rev=67e16d86f8ab4673504dbc39c439cb7d677bdaa8" },
     { name = "metr-signals", extras = ["starling"] },
     { name = "pytest", specifier = ">=8" },
     { name = "ruff", specifier = ">=0.8" },

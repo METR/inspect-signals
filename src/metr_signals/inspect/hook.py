@@ -11,9 +11,10 @@ from typing import override
 
 from inspect_ai import hooks
 from inspect_ai.event import Event
-from inspect_ai.log import Transcript, read_eval_log_async, resolve_event_calls, transcript
+from inspect_ai.log import Transcript, read_eval_log_async, transcript
 
 from metr_signals.exporters import Exporter, open_exporter
+from metr_signals.inspect._inspect_names import resolve_event_calls, subscribe_store
 from metr_signals.inspect.produce import InspectSignals, SampleEvents
 from metr_signals.signal import Producer, Signal
 
@@ -74,7 +75,7 @@ class _Run:
         for event in sample_transcript.events:
             # Catch-up runs in this subscriber's context, not the event's originating task.
             on_event(event, sample_transcript.attachments, live=False)
-        unsubscribe = sample_transcript.subscribe_store(on_event)
+        unsubscribe = subscribe_store(sample_transcript, on_event)
         self.sample_by_uuid[sample_uuid] = _Sample(events, sample_transcript, unsubscribe)
 
 

@@ -9,7 +9,7 @@ uv pip install "metr-signals @ git+https://github.com/METR/inspect-signals" \
   "inspect-ai @ git+https://github.com/METR/inspect_ai@67e16d86f8ab4673504dbc39c439cb7d677bdaa8"
 ```
 
-The package needs an Inspect build with [METR/inspect_ai#60](https://github.com/METR/inspect_ai/pull/60). The second line installs that pull request's head, until a `hawk-pin` branch has it. With stock Inspect, `metr_signals.inspect` fails to import.
+The package needs Inspect 0.3.292 or later. The second line installs METR's fork at the head of [METR/inspect_ai#60](https://github.com/METR/inspect_ai/pull/60), which exports the names the package uses; leave it out to use a release of Inspect, where the package reads the same objects from Inspect's private modules ([`_inspect_names.py`](src/metr_signals/inspect/_inspect_names.py)).
 
 ## The signal type
 
